@@ -1,8 +1,13 @@
-"""HomeKit's libraries are installed only when the option is on (review of #32).
+"""HomeKit's libraries come from the manifest, not from a runtime install.
 
-In the manifest they were installed for every user, and a failed install (or a
-clash with the core HomeKit integration's pin) stopped the whole integration
-from loading, not just HomeKit.
+Home Assistant resolves an integration's requirements together with the rest,
+before setup; installing them from inside a running config entry with
+async_process_requirements skipped that (HACS review, hacs/default#14889).
+They are the libraries the core HomeKit integration pins, so the manifest asks
+only for a minimum version: an exact pin or an upper bound would make Home
+Assistant move the core's own copy (and hassfest rejects both).
+The accessory module is still imported only when the option is on, inside the
+try: a HAP-python the accessory cannot use turns HomeKit off, not the intercom.
 """
 import ast
 import json
@@ -12,27 +17,45 @@ COMPONENT = Path(__file__).resolve().parents[1] / "custom_components" / "vimar_i
 HOMEKIT_LIBS = {"HAP-python", "PyQRCode", "base36"}
 
 
-def _names(reqs):
-    return {r.split(">")[0].split("=")[0].split("<")[0] for r in reqs}
+def _split(req):
+    for op in (">=", "==", "<=", "~=", "!=", ">", "<"):
+        if op in req:
+            name, _, rest = req.partition(op)
+            return name.strip(), op + rest
+    return req.strip(), ""
 
 
-def test_the_manifest_does_not_install_the_homekit_libraries():
-    manifest = json.loads((COMPONENT / "manifest.json").read_text())
-    assert not _names(manifest["requirements"]) & HOMEKIT_LIBS
+def _manifest_requirements():
+    return json.loads((COMPONENT / "manifest.json").read_text())["requirements"]
 
 
-def test_the_homekit_requirements_are_the_core_homekit_libraries():
-    tree = ast.parse((COMPONENT / "const.py").read_text())
-    reqs = next(ast.literal_eval(n.value) for n in ast.walk(tree)
-                if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "HOMEKIT_REQUIREMENTS")
-    assert _names(reqs) == HOMEKIT_LIBS
+def test_the_manifest_lists_the_homekit_libraries():
+    names = {_split(r)[0] for r in _manifest_requirements()}
+    assert HOMEKIT_LIBS <= names
 
 
-def test_setup_installs_them_before_importing_the_accessory():
+def test_the_homekit_libraries_have_only_a_minimum_version():
+    for req in _manifest_requirements():
+        name, spec = _split(req)
+        if name in HOMEKIT_LIBS:
+            assert spec.startswith(">="), req
+            assert "," not in spec and "<" not in spec, req
+
+
+def test_setup_does_not_install_requirements_at_runtime():
     source = (COMPONENT / "__init__.py").read_text()
-    install = source.index("async_process_requirements(hass, f\"{DOMAIN}.homekit\"")
-    load = source.index("from .homekit_accessory import async_setup_homekit")
-    assert install < load
+    assert "async_process_requirements" not in source
+    assert "HOMEKIT_REQUIREMENTS" not in (COMPONENT / "const.py").read_text()
+
+
+def test_the_accessory_is_imported_only_inside_the_guarded_setup():
+    tree = ast.parse((COMPONENT / "__init__.py").read_text())
+    top = {n.module for n in tree.body if isinstance(n, ast.ImportFrom)}
+    assert "homekit_accessory" not in top
+    guarded = [n for n in ast.walk(tree) if isinstance(n, ast.Try)
+               and any(isinstance(s, ast.ImportFrom) and s.module == "homekit_accessory"
+                       for s in ast.walk(n))]
+    assert guarded
 
 
 def test_removing_an_entry_needs_no_pyhap():

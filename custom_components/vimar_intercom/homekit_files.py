@@ -1,7 +1,7 @@
 """The HomeKit accessory's files, without importing pyhap.
 
-HAP-python is installed only when the HomeKit option is on (see __init__), so
-removing an entry must not need it.
+The accessory module (and pyhap) is imported only when the HomeKit option is
+on (see __init__), so removing an entry must not need it.
 """
 from __future__ import annotations
 
