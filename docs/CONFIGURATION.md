@@ -8,8 +8,9 @@
 - ffmpeg on the Home Assistant host (declared in the manifest) for the camera.
 - The plant's **pairing QR code** (from the VIEW app) **or** the SIP parameters entered by hand
   (id, password, domain, cloud proxy).
-- Python requirements, installed by Home Assistant: `pycryptodome` and `requests`, plus `HAP-python`
-  and `PyQRCode` for the optional HomeKit doorbell. There is no external SIP library; the stack is custom.
+- Python requirements, installed by Home Assistant: `pycryptodome` and `requests`; `HAP-python`,
+  `PyQRCode` and `base36` for the optional HomeKit doorbell (already in the official Home Assistant
+  images). There is no external SIP library; the stack is custom.
 
 
 ---

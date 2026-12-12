@@ -16,12 +16,11 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
-from homeassistant.requirements import async_process_requirements
 
 from . import av_passive, away_config, away_tts, runtime, webhook
 from . import log_buffer as _log_buffer
 from . import media_handler as media
-from .const import CONF_HOMEKIT_ACCESSORY, DEFAULT_HOMEKIT_ACCESSORY, DOMAIN, HOMEKIT_REQUIREMENTS
+from .const import CONF_HOMEKIT_ACCESSORY, DEFAULT_HOMEKIT_ACCESSORY, DOMAIN
 from .hub import VimarIntercomHub
 from .services import SERVICES as SERVICES
 from .services import _register_services, _unregister_services
@@ -300,11 +299,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # the rest of the integration keeps working.
     if entry.options.get(CONF_HOMEKIT_ACCESSORY, DEFAULT_HOMEKIT_ACCESSORY):
         try:
-            # Installed only when HomeKit is on: in the manifest they were
-            # installed for everyone, and a failed install (or a clash with
-            # the core HomeKit integration's pin) stopped the whole
-            # integration from loading, not just HomeKit.
-            await async_process_requirements(hass, f"{DOMAIN}.homekit", HOMEKIT_REQUIREMENTS)
+            # Imported only when HomeKit is on and inside the try: a
+            # HAP-python the accessory cannot use turns HomeKit off, not the
+            # rest of the integration. The libraries come from the manifest.
             from .homekit_accessory import async_setup_homekit  # noqa: PLC0415
 
             hass.data[DOMAIN][entry.entry_id]["homekit_stop"] = (

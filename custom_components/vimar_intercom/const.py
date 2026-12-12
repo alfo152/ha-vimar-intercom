@@ -143,10 +143,9 @@ DEFAULT_VIEW_KEEPALIVE_CLOUD = 120
 # Off by default: turning it on in the options shows a pairing QR code.
 CONF_HOMEKIT_ACCESSORY = "homekit_accessory"
 DEFAULT_HOMEKIT_ACCESSORY = False
-# Installed when the option is on, not from the manifest (see __init__). The
-# same libraries Home Assistant's own HomeKit integration uses; base36 and
-# PyQRCode build the pairing QR (pyhap's setup payload).
-HOMEKIT_REQUIREMENTS = ["HAP-python>=5.0.0", "PyQRCode>=1.2.1", "base36>=0.1.1"]
+# Its libraries (HAP-python, PyQRCode, base36) are in the manifest, with only a
+# minimum version: they are the ones Home Assistant's own HomeKit integration
+# pins. base36 and PyQRCode build the pairing QR (pyhap's setup payload).
 # Re-encode the video with a keyframe per second (on) or send the panel's own
 # packets (off: opens faster, but a packet lost on the relay freezes the
 # picture until the panel's next keyframe, up to 3 s).
