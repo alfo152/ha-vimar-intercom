@@ -7,11 +7,12 @@ calling the panel on their own.
 
 The integration has no always-on RTSP camera. Video exists only while the doorbell rings
 (preview) or a call is up (about 10 s for a "view" on a Tab 5S Up). It is served as MPEG-TS
-(H.264 + PCMU) on `http://<ha>:8123/api/vimar_intercom/av`, LAN only.
+(H.264 + PCMU) on `http://<ha>:8123/api/vimar_intercom/av`, LAN only, and every URL below needs the
+installation's key, `&auth=<key>` (see [The /av key](#the-av-key)), unless the request comes from a
+logged-in Home Assistant user.
 
 - **`/api/vimar_intercom/av`** (plain): opening it while idle **places a call** to the panel
-  ("Vedi esterno"). It is meant for Home Assistant's own camera stream and the card, and it
-  answers only an authenticated HA user or the installation's key (see [The /av key](#the-av-key)). A tool that
+  ("Vedi esterno"). It is meant for Home Assistant's own camera stream and the card. A tool that
   reconnects in a loop would keep calling a shared building panel: **never point Scrypted, go2rtc
   or Frigate at this URL**.
 - **`/api/vimar_intercom/av?autocall=0`** (passive, also `?mode=passive`): never calls. While a
@@ -43,12 +44,14 @@ Settings → Vimar Intercom → **Configure** → *`/av` stream key*, and append
 http://<ha>:8123/api/vimar_intercom/av?autocall=0&idle=image&auth=<key>
 ```
 
-- Plain `/av` (the one that calls) **requires** it, unless the request comes from a logged-in
-  Home Assistant user. The integration's own camera adds it by itself.
-- On the passive URLs it is **optional for now**: existing go2rtc/Frigate/Scrypted setups keep
-  working without it. Add it anyway; a later release will make it required there too, with a note
-  in the changelog.
-- A wrong key is refused (403) on every URL, passive ones included.
+- **Every** `/av` URL requires it, the passive ones (`autocall=0`, `mode=passive`, `idle=image`)
+  included, unless the request comes from a logged-in Home Assistant user. Without it the stream is
+  refused (403): the passive URLs carry the door's video and audio during every ring and call, and
+  without a key anything on the LAN could watch and listen. The integration's own camera adds it by
+  itself; go2rtc, Frigate and Scrypted need it in their URL, as in the examples below.
+- Up to 1.0.32 the key was optional on the passive URLs: a setup without `&auth=<key>` stops
+  working after the update (403 in the tool's log) until you add it.
+- A wrong key is refused (403) on every URL, too.
 - The parameter is named `auth` because Home Assistant masks that name when its stream logs a URL,
   and the integration masks it in its own logs. Other tools may still log the URL: if a log or a
   config with the key is ever shared, **regenerate** the key on the same options page and update
@@ -66,7 +69,7 @@ For two-way talk on the Echo Show (call the panel, answer by speaking), use the 
 [Echo Show as an intercom](SCRYPTED-ALEXA.md) as the camera instead of the FFmpeg Camera below.
 
 1. **Camera**: add a device with the *FFmpeg Camera* plugin. Stream URL
-   `http://<ha>:8123/api/vimar_intercom/av?autocall=0&idle=image`. Leave the stream "as is"
+   `http://<ha>:8123/api/vimar_intercom/av?autocall=0&idle=image&auth=<key>`. Leave the stream "as is"
    (H.264 baseline + AAC). Snapshots come from the stream: the standby frame while
    idle, the visitor during a ring. Prebuffer/rebroadcast can stay on: the stream is continuous
    and cheap.
@@ -93,11 +96,11 @@ For two-way talk on the Echo Show (call the panel, answer by speaking), use the 
 
 ```yaml
 streams:
-  vimar: "ffmpeg:http://<ha>:8123/api/vimar_intercom/av?autocall=0&idle=image#video=copy"
+  vimar: "ffmpeg:http://<ha>:8123/api/vimar_intercom/av?autocall=0&idle=image&auth=<key>#video=copy"
 ```
 
 The stream is `rtsp://<go2rtc>:8554/vimar` (and WebRTC/MSE from the go2rtc UI), always up.
-With the plain passive URL (`?autocall=0`, panel audio included, `#video=copy#audio=copy`) it is
+With the plain passive URL (`?autocall=0&auth=<key>`, panel audio included, `#video=copy#audio=copy`) it is
 empty while idle: go2rtc's producer starts on demand and retries, each retry one cheap 503.
 
 ## Frigate
@@ -115,7 +118,7 @@ Frigate's bundled go2rtc does the restream; the Frigate camera reads it. The str
 # frigate.yml
 go2rtc:
   streams:
-    vimar: "ffmpeg:http://<ha>:8123/api/vimar_intercom/av?autocall=0&idle=image#video=copy"
+    vimar: "ffmpeg:http://<ha>:8123/api/vimar_intercom/av?autocall=0&idle=image&auth=<key>#video=copy"
 
 cameras:
   vimar:
@@ -155,8 +158,12 @@ Check the `record` retention keys against your Frigate version (they moved betwe
 
 ## Troubleshooting
 
-- **403**: the request did not come from the LAN, or it passed through a proxy
-  (`X-Forwarded-For`). Talk to Home Assistant directly, by LAN IP or `127.0.0.1`.
+- **403**: the URL has no `&auth=<key>` or a wrong one (see [The /av key](#the-av-key); after
+  regenerating the key every URL needs the new one), or the request did not come from the LAN, or
+  it passed through a proxy (`X-Forwarded-For`). Talk to Home Assistant directly, by LAN IP or
+  `127.0.0.1`. The response body says which: `Forbidden (key required)`, `Forbidden (key)`,
+  `Forbidden (local network only)`. An empty `auth=` (the Scrypted script with `AV_KEY = ''`)
+  counts as a wrong key: `Forbidden (key)`.
 - **503 always, even during a ring**: the integration is not registered (check the
   `binary_sensor` / status), or the tool is hitting the plain URL from outside the cooldown and
   the panel refused (486). Use `?autocall=0`.
