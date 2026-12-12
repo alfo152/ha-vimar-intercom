@@ -1,6 +1,6 @@
 const TOKEN = 'PASTE_YOUR_TOKEN_HERE';          // HA long-lived access token (Profile > Security)
 const HA = 'http://homeassistant.local:8123';   // Home Assistant on the LAN, plain http
-const AV_KEY = '';                              // optional for now: the /av key (integration options)
+const AV_KEY = '';                              // required: the /av key (integration options)
 
 // Vimar intercom on Alexa (Scrypted, Scripts plugin). Setup: docs/SCRYPTED-ALEXA.md
 // Video: Home Assistant's continuous passive stream (standby picture at rest, the panel live
@@ -13,7 +13,7 @@ const AV_KEY = '';                              // optional for now: the /av key
 //  - already in a call (card, app): join it.
 // On close (stopIntercom) only a call the Echo placed or answered is hung up.
 // It never opens the door: the only actions it sends are call, answer and hangup.
-const URL = HA + '/api/vimar_intercom/av?autocall=0&idle=image' + (AV_KEY ? '&auth=' + AV_KEY : '');
+const URL = HA + '/api/vimar_intercom/av?autocall=0&idle=image&auth=' + encodeURIComponent(AV_KEY);
 const FRAME = 320;        // 20 ms of PCM16LE mono at 8 kHz, the audio_ws format
 const VOICE_RMS = 800;    // raise it if household noise answers a ring
 const VOICE_FRAMES = 10;  // 200 ms of voice in a row while ringing = "Answer"

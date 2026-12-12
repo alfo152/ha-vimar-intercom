@@ -236,10 +236,9 @@ async def start(rig):
 
 
 def av_url(path="/api/vimar_intercom/av") -> str:
-    """`path` with the installation's key (#63) when it places a call, as HA's camera
-    sends it to its stream worker. Passive paths (autocall=0) stay as given: the key
-    is optional there, and the tests for that case must keep working without it."""
-    if "autocall=0" in path or "mode=passive" in path or f"{runtime.AV_KEY_PARAM}=" in path:
+    """`path` with the installation's key (#63), as HA's camera sends it to its stream
+    worker and as go2rtc/Frigate are configured (docs/EXTERNAL.md): every mode wants it."""
+    if f"{runtime.AV_KEY_PARAM}=" in path:
         return path
     return f"{path}{'&' if '?' in path else '?'}{runtime.AV_KEY_PARAM}={quote(runtime.AV_KEY)}"
 
@@ -247,7 +246,7 @@ def av_url(path="/api/vimar_intercom/av") -> str:
 class AvClient:
     """Legge /av come go2rtc: finito uno stream si riconnette dopo `retry` s
     (`reconnect=False`: una volta sola, come l'iPhone che apre la camera).
-    A calling path gets the key, like the integration's camera (av_url)."""
+    Every path gets the key, like the integration's camera and go2rtc (av_url)."""
 
     def __init__(self, base, retry=0.3, reconnect=True, path="/api/vimar_intercom/av"):
         self.base, self.retry, self.reconnect, self.path = base, retry, reconnect, path

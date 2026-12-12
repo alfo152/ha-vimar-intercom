@@ -37,7 +37,7 @@ Tab 5S Up (40515), Scrypted and an Echo Show.
 3. **Constants**, in the first three lines:
    - `TOKEN`: the long-lived token;
    - `HA`: Home Assistant on the LAN, plain `http` (e.g. `http://192.168.1.10:8123`);
-   - `AV_KEY`: the [/av key](EXTERNAL.md#the-av-key), optional for now, leave `''` to skip it.
+   - `AV_KEY`: the [/av key](EXTERNAL.md#the-av-key), required: without it the video is refused (403).
 4. **Save, then Run.** Both. A previous version keeps running until you press *Run*: this is the
    most common reason why a change "does nothing".
 5. **Audio for the Echo.** On the new device: *Rebroadcast* (prebuffer) settings → *FFmpeg Output

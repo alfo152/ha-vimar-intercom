@@ -199,7 +199,7 @@ automation: set **Ring snapshot folder** in the options. Test your automations w
 that hangs Home Assistant until the ffmpeg probe times out.
 
 **Scrypted (Alexa chime, Echo Show), go2rtc, Frigate**: use
-`/api/vimar_intercom/av?autocall=0&idle=image`, a continuous stream that never calls the panel
+`/api/vimar_intercom/av?autocall=0&idle=image&auth=<key>` (the [/av key](EXTERNAL.md#the-av-key)), a continuous stream that never calls the panel
 (standby frame while idle, live video during rings and calls; `?autocall=0` alone answers 503
 while idle instead), and forward the doorbell `event` with an automation. Setup in
 [[EXTERNAL.md](EXTERNAL.md)](EXTERNAL.md).

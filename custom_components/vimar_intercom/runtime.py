@@ -177,8 +177,8 @@ DOOR_ESTERNO: str = ""   # sip:<DOOR_TARGET>@<domain> — destinatario dell'apri
 # al primo avvio se mancano. Mai costanti: vedi nota in const.py.
 DEVICE_IMEI: str = ""
 DEVICE_UUID: str = ""
-# Key for /av (#63): plain /av places a call, so it wants an authenticated HA user
-# or this key in the `auth` query parameter. Generated once, stored in the entry,
+# Key for /av (#63): every mode of /av, passive included, wants an authenticated HA
+# user or this key in the `auth` query parameter. Generated once, stored in the entry,
 # never expires (the stream worker reuses its URL on every reconnect). `auth` is
 # the name HA's stream component masks in its own logs; log_redact masks it in ours.
 AV_KEY_PARAM = "auth"

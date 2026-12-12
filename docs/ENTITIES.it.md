@@ -199,7 +199,7 @@ serve un'automazione: imposta **Cartella foto squillo** nelle opzioni. Prova le 
 blocca Home Assistant finché la sonda di ffmpeg non scade.
 
 **Scrypted (campanello Alexa, Echo Show), go2rtc, Frigate**: usa
-`/api/vimar_intercom/av?autocall=0&idle=image`, uno stream continuo che non chiama mai la targa
+`/api/vimar_intercom/av?autocall=0&idle=image&auth=<chiave>` (la [chiave di /av](EXTERNAL.md#the-av-key)), uno stream continuo che non chiama mai la targa
 (immagine di standby a riposo, video dal vivo durante squilli e chiamate; `?autocall=0` da solo
 risponde invece 503 a riposo), e inoltra l'`event` del campanello con un'automazione. Istruzioni
 in [[EXTERNAL.md](EXTERNAL.md)](EXTERNAL.md) (in inglese).

@@ -773,9 +773,57 @@ def test_a_wrong_key_is_refused_in_every_mode_even_for_a_user(views, av_key, que
     assert all(k not in caplog.text for k in (av_key, wrong))
 
 
-def test_passive_av_keeps_working_without_the_key(views, av_key):
+PASSIVE = [{"autocall": "0"}, {"mode": "passive"}, {"autocall": "0", "idle": "image"},
+           {"mode": "passive", "idle": "image"}]
+
+
+@pytest.mark.parametrize("query", PASSIVE)
+def test_passive_av_without_key_or_user_is_refused(views, av_key, av_stream, query, monkeypatch, caplog):
+    """HACS review (hacs/default#14889): passive /av streamed the door's video and
+    audio to anyone on the LAN during every ring and call. Now it wants the key or
+    an authenticated HA user, like plain /av; 403, never 401 (see below)."""
+    subscribed = []
+
+    async def subscribe(*a):
+        subscribed.append(a)
+    monkeypatch.setattr(views.av_passive, "subscribe", subscribe)
     hub = ViewHub()
-    r = _av_req(views, hub, _anon({"autocall": "0"}))
+    hub.video_active = True  # during a ring: the case that leaked
+    with caplog.at_level("DEBUG"):
+        r = _av_req(views, hub, _anon(query))
+    assert (r.status, r.text) == (403, "Forbidden (key required)")
+    assert hub.opened == 0 and not subscribed
+    assert "AV stream refused" in caplog.text
+
+
+def test_an_anonymous_request_is_refused_before_anything_else(views, av_key):
+    """Without key or user the answer is 403 even while the integration is not
+    loaded: an anonymous caller learns nothing about its state."""
+    r = _av_req(views, None, _anon({"autocall": "0"}))
+    assert (r.status, r.text) == (403, "Forbidden (key required)")
+
+
+@pytest.mark.parametrize("query", PASSIVE[:2])
+def test_passive_av_with_the_key_streams(views, av_key, av_stream, query, caplog):
+    hub = ViewHub()
+    hub.video_active = True
+    av_stream.queue = _queue(b"ts")
+    with caplog.at_level("DEBUG"):
+        r = _av_req(views, hub, _anon({**query, runtime.AV_KEY_PARAM: av_key}))
+    assert r.chunks == [b"ts"] and hub.opened == 0
+    assert av_key not in caplog.text
+
+
+def test_passive_idle_image_with_the_key_streams(views, av_key, passive):
+    passive.queue = _queue(b"standby")
+    r = _av_req(views, ViewHub(), _anon({"autocall": "0", "idle": "image", runtime.AV_KEY_PARAM: av_key}))
+    assert r.chunks == [b"standby"]
+
+
+@pytest.mark.parametrize("query", PASSIVE[:2])
+def test_passive_av_for_an_authenticated_user_needs_no_key(views, av_key, query):
+    hub = ViewHub()
+    r = _av_req(views, hub, Request(query=query))
     assert (r.status, r.text) == (503, "No call (passive)") and hub.opened == 0
 
 
