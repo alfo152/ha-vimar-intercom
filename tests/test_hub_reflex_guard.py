@@ -54,3 +54,36 @@ def test_whether_the_last_viewer_leaving_ends_the_call(monkeypatch):
     h._stream_viewers = 0
     monkeypatch.setattr(hub_mod.sip, "in_call", False, raising=False)
     assert not h.should_hang_up_for_viewers(), "nothing left to hang up"
+
+
+def test_stream_opened_settles_after_ring_answered_elsewhere(monkeypatch):
+    """When the indoor monitor or VIEW app answers a ring, a HomeKit user
+    tapping the notification seconds later must not INVITE the busy panel."""
+    h = hub_mod.VimarIntercomHub()
+    monkeypatch.setattr(h, "_touch", lambda: None)
+    for name, value in (("in_call", False), ("calling", False), ("registered", True)):
+        monkeypatch.setattr(hub_mod.sip, name, value, raising=False)
+    monkeypatch.setattr(hub_mod.sip, "ringing", lambda: False)
+    calls = []
+
+    async def do_call(target=None, **_kw):
+        calls.append(target)
+        return True, "200"
+
+    monkeypatch.setattr(hub_mod.sip, "do_call", do_call)
+    h._answered_elsewhere()
+
+    async def main():
+        # Both HomeKit (reflex_guard=False) and /av (reflex_guard=True) skip auto-call.
+        hk_open = await h.stream_opened(reflex_guard=False)
+        h._stream_viewers = 0
+        av_open = await h.stream_opened(reflex_guard=True)
+        h._stream_viewers = 0
+        # Once the settle window expires, HomeKit can call again.
+        h._ring_elsewhere_at -= hub_mod.RING_ELSEWHERE_SETTLE + 1.0
+        after_settle = await h.stream_opened(reflex_guard=False)
+        await asyncio.sleep(0)
+        return hk_open, av_open, after_settle
+
+    assert asyncio.run(main()) == (False, False, True)
+    assert calls == [None]

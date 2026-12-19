@@ -783,6 +783,12 @@ class VimarDoorbell(Camera):
         while not (self._hub.video_active or self._hub.in_call) and waited < CALL_WAIT:
             if session_info.get("stopping"):
                 return False
+            if not self._hub.call_coming:
+                # The auto-call already failed (486 Busy Here, 404, 503) or the
+                # ring ended before video arrived: fail immediately instead of
+                # leaving the Home app spinning for the full 15 s CALL_WAIT.
+                _LOGGER.warning("HomeKit: call ended before connecting (after %.1f s)", waited)
+                return False
             await asyncio.sleep(0.02)
             waited += 0.02
         if not (self._hub.video_active or self._hub.in_call):

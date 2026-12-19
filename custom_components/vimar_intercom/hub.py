@@ -35,6 +35,11 @@ STREAM_HANGUP_DELAY = 30
 # Chi apre la camera senza aver guardato /av alla fine (dashboard dopo la card,
 # HomeKit) chiama anche entro il minuto.
 AUTO_CALL_COOLDOWN = 60
+# After another device (indoor Tab, VIEW app) answers a ring, hold automatic
+# calls (including HomeKit notification taps with reflex_guard=False) for a
+# short settle window so HA does not INVITE the busy entrance panel right
+# into their live conversation. Explicit calls and new rings are unaffected.
+RING_ELSEWHERE_SETTLE = 15.0
 # Tetto del clip dello squillo (video dell'anteprima e, se rispondiamo noi, della chiamata).
 CLIP_MAX_S = 60
 # The longest a view opening during an automatic hang-up waits for it.
@@ -252,6 +257,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # Call-ID of the last real ring, and whether another device answered it (#164)
         self._ring_cid: str | None = None
         self._ring_elsewhere = False
+        self._ring_elsewhere_at = -1e9
         # HA answered the last ring (Rispondi or the away message). Unlike _ring_answered
         # it lasts until the next ring: a late C;<id>;ANSWERED must not rewrite the outcome.
         self._ring_taken = False
@@ -618,6 +624,13 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         if self._call_in_view:
             return True
         now = time.monotonic()
+        if now - self._ring_elsewhere_at < RING_ELSEWHERE_SETTLE:
+            _LOGGER.info(
+                "Stream opened %.1fs after a ring was answered on another device: "
+                "skipping auto-call to avoid interrupting that call",
+                now - self._ring_elsewhere_at,
+            )
+            return False
         if (reflex_guard and self._viewers_left_at >= self._auto_ended_at
                 and now - self._auto_ended_at < AUTO_CALL_COOLDOWN):
             _LOGGER.info("Stream riaperto subito dopo la fine del precedente: "
@@ -1419,6 +1432,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                 or self._ring_elsewhere or self._ring_opened):
             return
         self._ring_elsewhere = True
+        self._ring_elsewhere_at = time.monotonic()
         _LOGGER.info("Ring answered on another device")
         self._log_outcome("answered_elsewhere")
 
@@ -1511,6 +1525,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                     self._ring_declined = False
                     self._ring_cid = sip.pending_incoming.get("cid")
                     self._ring_elsewhere = self._ring_taken = self._ring_opened = False
+                    self._ring_elsewhere_at = -1e9
                     # Foto e clip sono di questo squillo: quelli di prima non vanno in notifica
                     for k in ("last_photo", "last_photo_path", "last_photo_v", "last_clip", "last_clip_path"):
                         st[k] = None

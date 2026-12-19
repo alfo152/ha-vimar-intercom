@@ -1834,6 +1834,38 @@ def test_reconfigure_stream_and_tmmbr_adapt_transcoder_with_rate_limit(transcodi
     asyncio.run(scenario())
 
 
+def test_open_call_fails_fast_when_auto_call_dies(acc, monkeypatch):
+    """If the placed auto-call fails immediately (486 Busy Here, 404, 503),
+    hub.call_coming drops to False: _open_call must return immediately instead
+    of spinning for the full 15 s CALL_WAIT."""
+    import time as _time
+
+    a, _procs, gate = acc
+    a._hub.video_active = a._hub.in_call = False
+    a._hub.call_coming = True
+    info = session()
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+
+        async def fail_fast():
+            await asyncio.sleep(0.04)
+            a._hub.call_coming = False
+
+        t0 = _time.monotonic()
+        task = asyncio.create_task(fail_fast())
+        ok = await a.start_stream(info, {})
+        await task
+        return ok, _time.monotonic() - t0
+
+    ok, elapsed = asyncio.run(scenario())
+    assert ok is False
+    assert elapsed < 1.0, f"should fail fast, took {elapsed:.2f}s"
+    assert a._hub._stream_viewers == 0
+    assert "a_sock" not in info and "v_sock" not in info
+
+
 def test_no_early_re_encoder_during_a_ring(acc, monkeypatch):
     """Review of #48: a ring from another panel also makes a view "in view". The
     early start would take R.INTERCOM's SPS/PPS, not the ringing panel's; the
