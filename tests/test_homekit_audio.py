@@ -293,6 +293,58 @@ class TestTheVoiceDecoderComesAndGoes:
         assert talk.recvfrom(2048)[0].endswith(b"ancora")
         assert len(bridge._test_starts) == 2
 
+    def test_silence_keepalive_keeps_decoder_warm_and_reanchors_next_talk(self, bridge_rig, monkeypatch):
+        """Between Talk presses (>10 s silence), periodic Opus silence keepalives
+        keep ffmpeg alive, and the next phone packet re-anchors its sequence and
+        timestamp cleanly without colliding with keepalive packets."""
+        loop, bridge, phone, ours, talk, pump = bridge_rig
+        ctx = srtp.SRTPContext(KEY)
+        phone.sendto(ctx.protect(rtp(10, 16000, payload=b"ciao", ssrc=0xAAAA)), ours)
+        pump()
+        first, _ = talk.recvfrom(2048)
+        seq0, ts0, ssrc0 = struct.unpack_from("!HII", first, 2)
+        assert seq0 == 10 and ts0 == 48000 and ssrc0 == 0xAAAA
+
+        # Simulate a pause and run the keepalive loop with a short interval.
+        monkeypatch.setattr(audio, "TALK_KEEPALIVE_S", 0.03)
+        fake_proc = types.SimpleNamespace(returncode=0)
+        bridge._talk_proc = fake_proc
+        bridge._talk_last_at = time.monotonic() - 1.0
+        async def start_ka():
+            bridge._track(bridge._keep_talk_alive(fake_proc))
+        loop.run_until_complete(start_ka())
+        pump(0.08)
+        ka, _ = talk.recvfrom(2048)
+        ka_seq, ka_ts, ka_ssrc = struct.unpack_from("!HII", ka, 2)
+        assert ka[12:] == audio._OPUS_SILENCE
+        assert ka_ssrc == 0xAAAA and ka_seq == 11 and ka_ts > ts0
+        # Drain any additional keepalives sent during pump(0.08).
+        talk.settimeout(0.02)
+        last_ka_seq, last_ka_ts = ka_seq, ka_ts
+        while True:
+            try:
+                more, _ = talk.recvfrom(2048)
+                last_ka_seq, last_ka_ts = struct.unpack_from("!HI", more, 2)
+            except OSError:
+                break
+        talk.settimeout(2)
+        bridge._talk_proc = None  # stop keepalive loop before resuming Talk
+
+        # Phone resumes Talk with seq=11 (would collide with keepalive seq 11!)
+        # and a timestamp older than the keepalive's timestamp, even with a new SSRC.
+        phone.sendto(ctx.protect(rtp(11, 16320, payload=b"eccomi", ssrc=0xBBBB)), ours)
+        pump()
+        resumed, _ = talk.recvfrom(2048)
+        r_seq, r_ts, r_ssrc = struct.unpack_from("!HII", resumed, 2)
+        assert resumed.endswith(b"eccomi")
+        assert r_ssrc == 0xAAAA, "decoder SSRC stays sticky across phone SSRC change"
+        assert r_seq == (last_ka_seq + 1) & 0xFFFF, "never collides with keepalive seq"
+        assert audio._signed32(r_ts - last_ka_ts) >= 960, "strictly monotonic past keepalive ts"
+
+    def test_keepalive_is_noop_before_voice_arrives(self, bridge_rig):
+        _loop, bridge, _phone, _ours, _talk, _pump = bridge_rig
+        assert bridge._send_talk_keepalive() is False
+
 
 class TestABrokenVoiceDecoder:
     """ffmpeg that fails to start, or exits at once, was relaunched on every
@@ -474,15 +526,15 @@ class TestStopping:
 
 
 class TestFirstVoice:
-    """Answering on Talk needs someone talking, not just packets from the phone:
-    if iOS sends audio with the microphone closed, opening the view must not
-    answer the ring (same rule as the voice answer on /audio_ws)."""
+    """Answering on Talk needs real speech, not silence or a stray mic click,
+    but must tolerate natural consonant dips and conversational iPhone levels
+    (the old VOICE_RMS=800 + instant-reset rule failed on 0/33 field rings)."""
 
     @staticmethod
     def bridge(fired):
         b = audio.AudioBridge.__new__(audio.AudioBridge)
         b._on_first_voice = lambda: fired.append(True)
-        b._voice_fired, b._loud_ms = False, 0
+        b._voice_fired, b._loud_ms, b._quiet_ms = False, 0, 0
         return b
 
     @staticmethod
@@ -499,16 +551,32 @@ class TestFirstVoice:
             b._note_voice(self.frame(200))
         assert fired == []
 
-    def test_a_short_blip_does_not_answer(self):
+    def test_a_short_blip_followed_by_a_pause_does_not_answer(self):
         fired = []
         b = self.bridge(fired)
-        n = audio.media.VOICE_ANSWER_MS // audio.PCM_FRAME_MS - 1
+        n = audio.HOMEKIT_VOICE_ANSWER_MS // audio.PCM_FRAME_MS - 1
+        pause = audio.HOMEKIT_VOICE_GAP_MS // audio.PCM_FRAME_MS + 1
         for _ in range(n):
             b._note_voice(self.frame(5000))
-        b._note_voice(self.frame(0))              # the blip ends: the count restarts
+        for _ in range(pause):                    # real pause (>60 ms): count resets
+            b._note_voice(self.frame(0))
         for _ in range(n):
             b._note_voice(self.frame(5000))
         assert fired == []
+
+    def test_natural_speech_with_consonant_dips_and_normal_volume_answers(self):
+        """Saying 'Pronto?' at conversational iPhone AGC levels (~RMS 500-700)
+        has 20-40 ms stop-consonant closures: it must bridge them and answer."""
+        fired = []
+        b = self.bridge(fired)
+        # First syllable (60 ms @ RMS 550), 40 ms /t/ closure (RMS 0), second syllable (60 ms @ RMS 550)
+        for _ in range(3):
+            b._note_voice(self.frame(550))
+        for _ in range(2):
+            b._note_voice(self.frame(0))
+        for _ in range(3):
+            b._note_voice(self.frame(550))
+        assert fired == [True]
 
     def test_sustained_speech_answers_once(self):
         fired = []

@@ -781,6 +781,32 @@ def test_the_views_ffmpeg_reads_the_tap_on_loopback_only(acc, monkeypatch):
     _close(a, info)
 
 
+def test_homehub_60ms_audio_uses_wider_tx_cap(acc, monkeypatch):
+    """A Home Hub relaying remote views negotiates a_packet_time=60 ms:
+    _open_audio wires a 1120 B TX cap instead of clipping against 640 B."""
+    a, procs, gate = acc
+    captured = []
+
+    class CapBridge(FakeBridge):
+        def __init__(self, *args, on_first_voice=None):
+            captured.append(args[4])
+            super().__init__(*args, on_first_voice=on_first_voice)
+
+    monkeypatch.setattr(hk, "AudioBridge", CapBridge)
+    info = session()
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        assert await a.start_stream(info, {"a_packet_time": 60})
+        await a.stop_stream(info)
+
+    asyncio.run(scenario())
+    assert len(captured) == 1
+    assert captured[0].func is media.send_audio
+    assert captured[0].keywords == {"max_bytes": media.tx_cap_for(60)}
+
+
 # ─── the shared encoder follows the call ──────────────────────────────────────
 
 @pytest.fixture

@@ -1228,22 +1228,21 @@ def close_transports():
         video_proto = None
 
 
-# Cap on queued voice. The pacer sends in real time, so everything queued is
-# delay the person at the panel hears, and it never shrinks back: after one
-# network hiccup a 1 s queue kept the whole rest of the call 1 s late. 80 ms
-# (four packets) holds one of the browser's 43-46 ms bursts plus what is
-# left of the previous one; the oldest audio is dropped first. A frame goes
-# out as soon as 160 bytes are queued.
+# Default cap on queued voice for 20 ms callers and the browser card (43 ms
+# blocks). The pacer sends in real time, so everything queued is delay the
+# person at the panel hears, and it never shrinks back: after one network
+# hiccup a 1 s queue kept the whole rest of the call 1 s late. 80 ms (four
+# packets) holds one of the browser's 43-46 ms bursts plus what is left of the
+# previous one; the oldest audio is dropped first. A frame goes out as soon as
+# 160 bytes are queued.
 #
-# Tried and rejected: a 200 ms cap with a 40 ms pre-buffer after each
-# underrun. The pre-buffer adds 20-40 ms at the start of every talk spurt,
-# and the larger cap lets a standing queue of up to 200 ms build when the
-# phone sends in bursts, which never drains because we send in real time.
-# What it buys is smoother input, but the relay and the panel drop packets
-# anyway (measured while working on the video re-encode), so little of it
-# can be heard. Latency matters more here than an occasional silence frame
-# on an underrun.
-_TX_MAX = 640  # 80 ms of μ-law
+# A HomeKit Home Hub relaying remote calls negotiates 60 ms Opus packets
+# (480 B of μ-law per burst). At 640 B only 20 ms of headroom remained, so any
+# jitter or talk-decoder burst dropped >22% of speech on loopback. Callers
+# with larger packet times pass ``max_bytes=tx_cap_for(ptime_ms)`` so 20 ms
+# callers stay at 80 ms while 60 ms HomeHub bursts get 140 ms (two bursts plus
+# one 20 ms pacer slot).
+_TX_MAX = 640  # 80 ms of μ-law (8 bytes per ms at 8 kHz)
 
 # 20 ms di silenzio PCMU: keepalive quando non c'è voce in coda. La targa
 # chiude un "Vedi esterno" se non riceve RTP per ~10 s, anche se il video
@@ -1255,8 +1254,16 @@ SILENCE_ULAW = ulaw_encode(bytes(320))
 _silence_limit: float | None = None  # vedi setup_media
 
 
-def send_audio(pcm_data: bytes):
-    """PCM16LE 8 kHz (microfono della card, messaggio di assenza) → coda del pacer.
+def tx_cap_for(packet_time_ms: int) -> int:
+    """TX queue cap (bytes of 8 kHz μ-law) for a caller delivering bursts of
+    ``packet_time_ms`` ms (20 ms -> 640 B, 60 ms HomeHub -> 1120 B)."""
+    ptime_bytes = max(0, int(packet_time_ms)) * 8
+    return max(_TX_MAX, ptime_bytes * 2 + 160)
+
+
+def send_audio(pcm_data: bytes, *, max_bytes: int | None = None):
+    """PCM16LE 8 kHz (microfono della card, HomeKit Talk, messaggio di assenza)
+    → coda del pacer.
 
     Fino alla 1.0.9 ogni blocco del browser diventava un pacchetto: 341-371
     campioni (43-46 ms) a raffiche, contro l'a=ptime:20 che offriamo."""
@@ -1264,7 +1271,8 @@ def send_audio(pcm_data: bytes):
         _note_tx_level(pcm_data)
         buf = audio_proto.tx_buf
         buf += ulaw_encode(pcm_data)
-        del buf[:max(0, len(buf) - _TX_MAX)]
+        cap = max(_TX_MAX, max_bytes or 0)
+        del buf[:max(0, len(buf) - cap)]
 
 
 # Livello della voce in uscita, in DEBUG ogni 2 s. Il conteggio `tx=` dice che i

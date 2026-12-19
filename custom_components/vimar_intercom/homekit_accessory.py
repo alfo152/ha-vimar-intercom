@@ -780,10 +780,17 @@ class VimarDoorbell(Camera):
         if session_info.get("stopping"):
             return False
         rate = int(stream_config.get("a_sample_rate") or 16) * 1000
+        a_ptime = int(stream_config.get("a_packet_time") or 20)
+        # Home Hubs relaying remote calls negotiate 60 ms Opus packets (480 B
+        # μ-law bursts), which clipped against the default 640 B (80 ms) cap.
+        # Keep 20 ms views on the bare media.send_audio cap; size larger packet
+        # times to hold two bursts plus one 20 ms pacer slot.
+        tx_cap = media.tx_cap_for(a_ptime)
+        on_pcm = media.send_audio if tx_cap <= media._TX_MAX else partial(media.send_audio, max_bytes=tx_cap)
         bridge = AudioBridge(
             session_info["a_sock"],
             (session_info["address"], session_info["a_port"]),
-            session_info["a_srtp_key"], rate, media.send_audio,
+            session_info["a_srtp_key"], rate, on_pcm,
             on_first_voice=lambda: self._first_voice(session_info))
         bridge.on_first_audio = lambda: self._first_audio(session_info)
         session_info["bridge"] = bridge
@@ -793,7 +800,6 @@ class VimarDoorbell(Camera):
 
         a_pt = _pt(stream_config.get("a_payload_type"), 110)
         a_bitrate = int(stream_config.get("a_max_bitrate") or 24)
-        a_ptime = int(stream_config.get("a_packet_time") or 20)
         black_video = [] if direct else [
             # A call without video (the indoor monitor calling): a black
             # picture, or the Home app keeps spinning.
