@@ -126,6 +126,7 @@ class FakePeer:
         self.on_invite = None          # async fn(peer, msg)
         self.register_code = None      # forza una risposta finale alla REGISTER
         self.info_auth = False         # il proxy sfida (407) gli INFO senza Proxy-Authorization
+        self.bye_auth = False          # il proxy sfida (407) i BYE senza Proxy-Authorization
         self._inv_branch: dict[str, str] = {}   # branch dell'INVITE mandato, per il CANCEL
         self._forked: dict[str, str] = {}       # cid → branch del ramo doppio (fork_ring)
         self.connections = 0
@@ -309,6 +310,14 @@ class FakePeer:
         if m.kind == "INFO" and self.info_auth and "proxy-authorization" not in m.hdrs:
             self.send(response(m, 407, "Proxy Authentication Required", extra=(
                 f'Proxy-Authenticate: Digest realm="{DOMAIN}", nonce="n-info"\r\n')))
+            return
+        if m.kind == "BYE" and self.bye_auth:
+            if "proxy-authorization" not in m.hdrs:
+                self.send(response(m, 407, "Proxy Authentication Required", extra=(
+                    f'Proxy-Authenticate: Digest realm="{DOMAIN}", nonce="n-bye"\r\n')))
+                return
+            ok = check_digest(m, "BYE", m.h("proxy-authorization"))
+            self.reply(m, 200 if ok else 403, "OK" if ok else "Forbidden")
             return
         if m.kind == "REGISTER":
             if self.register_code:

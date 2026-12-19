@@ -855,17 +855,18 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         self._call_timeout_task = asyncio.create_task(self._call_timeout())
 
     def _cancel_call_timeout(self):
-        if self._call_timeout_task:
-            self._call_timeout_task.cancel()
-            self._call_timeout_task = None
+        task, self._call_timeout_task = self._call_timeout_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
 
     async def _call_timeout(self):
         try:
             await asyncio.sleep(MAX_CALL_DURATION)
             if sip.in_call:
                 _LOGGER.info("Max call duration (%ds) reached, hanging up", MAX_CALL_DURATION)
-                self._auto_called = False
-                await sip.do_hangup()
+                # Route through async_hangup so the hang-up guard (_hanging_up)
+                # holds any view opening while this BYE is in flight.
+                await self.async_hangup()
         except asyncio.CancelledError:
             pass
 

@@ -100,6 +100,7 @@ call_state = {
     "local_sdp": None,   # il nostro SDP: riusato nel 200 a un re-INVITE
     "silence_limit": None,  # s di silenzio verso la targa (solo "Vedi esterno"); None = senza limite
     "incoming": None,    # True = incoming ring answered, False = outgoing call (SPS/PPS key)
+    "info_unsupported": False,  # peer answered 405/501 to INFO picture_fast_update in this dialog
 }
 
 pending_responses: dict[str, asyncio.Queue] = {}
@@ -709,8 +710,10 @@ async def _close_orphan_invite(code: int, hdrs: dict, ack: bool = True) -> None:
                    f"Content-Length: 0\r\n\r\n")
     if code < 300 and not (in_call and cid == call_state["call_id"]):
         _LOGGER.warning("200 OK di una chiamata già annullata (%s): chiudo il dialogo con BYE", cid[:24])
+        auth_hdr = (f"Proxy-Authorization: {_make_auth('BYE', uri, _proxy_challenge)}\r\n"
+                    if _proxy_challenge else "")
         await send(f"BYE {uri} SIP/2.0\r\n{_via_line(_gen())}{head}CSeq: {num + 1} BYE\r\n"
-                   f"User-Agent: {C.USER_AGENT}\r\nContent-Length: 0\r\n\r\n")
+                   f"User-Agent: {C.USER_AGENT}\r\n{auth_hdr}Content-Length: 0\r\n\r\n")
 
 
 async def _udp_reader_task():
@@ -1245,6 +1248,7 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
     call_state["local_sdp"] = sdp
     call_state["silence_limit"] = silence_limit
     call_state["incoming"] = False
+    call_state["info_unsupported"] = False
 
     vimar_callid = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
     inv_branch = ""
@@ -1519,7 +1523,13 @@ async def send_keyframe_request():
     if _keyframe_lock.locked():
         _LOGGER.debug("Keyframe request dropped: one is in flight")
         return
-    if not (in_call and call_state["call_id"]) and not (R.USE_LOCAL_UDP and early_media()):
+    if in_call and call_state["call_id"]:
+        if call_state.get("info_unsupported"):
+            return
+    elif R.USE_LOCAL_UDP and early_media():
+        if pending_incoming.get("info_unsupported"):
+            return
+    else:
         return
     async with _keyframe_lock:
         await _send_keyframe_request()
@@ -1621,6 +1631,16 @@ async def _send_keyframe_request():
                     await send(_info(auth=_make_auth("INFO", info_target, ch)))
                     _LOGGER.debug("Re-sent INFO with Proxy-Authorization after %d", code)
                     continue  # e si aspetta la risposta di QUESTO INFO (seq nuovo)
+            elif code in (405, 501):
+                # Peer explicitly refuses SIP INFO picture_fast_update (e.g.
+                # 40517 cloud returns 501): stop hammering it on every lost
+                # video packet for the remainder of this dialog.
+                if cid == call_state.get("call_id"):
+                    call_state["info_unsupported"] = True
+                elif cid == pending_incoming.get("cid"):
+                    pending_incoming["info_unsupported"] = True
+                _LOGGER.debug("INFO picture_fast_update unsupported (%d) for call %s: suppressing",
+                              code, cid[:24])
             break
     finally:
         queue = pending_responses.get(cid)
@@ -1667,30 +1687,72 @@ async def do_hangup(on_local_end=None):
     if ttag:
         to_hdr += f";tag={ttag}"
 
-    bye = (f"BYE {target_uri} SIP/2.0\r\n"
-           f"{_via_line(_gen())}"
-           f"{route}"
-           f"Max-Forwards: 70\r\n"
-           f"To: {to_hdr}\r\n"
-           f"From: <sip:{R.SIP_USER}@{R.SIP_DOMAIN}>;tag={ftag}\r\n"
-           f"Call-ID: {cid}\r\n"
-           f"CSeq: {_next_cseq()} BYE\r\n"
-           f"User-Agent: {C.USER_AGENT}\r\n"
-           f"Content-Length: 0\r\n\r\n")
+    def _bye_msg(auth=None, auth_hdr="Proxy-Authorization"):
+        m = (f"BYE {target_uri} SIP/2.0\r\n"
+             f"{_via_line(_gen())}"
+             f"{route}"
+             f"Max-Forwards: 70\r\n"
+             f"To: {to_hdr}\r\n"
+             f"From: <sip:{R.SIP_USER}@{R.SIP_DOMAIN}>;tag={ftag}\r\n"
+             f"Call-ID: {cid}\r\n"
+             f"CSeq: {_next_cseq()} BYE\r\n"
+             f"User-Agent: {C.USER_AGENT}\r\n")
+        if auth:
+            m += f"{auth_hdr}: {auth}\r\n"
+        return m + "Content-Length: 0\r\n\r\n"
+
     # INFO: nei log del campo si deve leggere chi ha chiuso, noi o il citofono.
     _LOGGER.info("BYE inviato da Home Assistant (call %s)", cid[:24])
     # La chiamata è finita quando il BYE parte (RFC 3261 §15.1.1), non quando
     # risponde: media spento e stato idle subito. Fino alla 1.0.10 si aspettava la
-    # risposta, e sul cloud (BYE mai risposto) la card restava "in chiamata" per
-    # 5 s, finché non chiudeva la targa. call_state resta finché non è risposto,
-    # così il BYE incrociato della targa trova ancora il dialogo (200, non 481).
+    # risposta, e sul cloud un BYE non autenticato o senza risposta teneva la card
+    # "in chiamata" per 5 s. call_state resta finché il BYE finisce, così un BYE
+    # incrociato della targa trova ancora il dialogo (200, non 481).
     _set_in_call(False)
     await media.stop_media()
     await broadcast("call_ended", "Chiamata terminata")
+    # Vimar's cloud Flexisip proxy challenges in-dialog BYE with 407 (or 401):
+    # previously do_hangup sent BYE unauthenticated and ignored the 407, leaving
+    # the entrance panel busy until its own timeout (486 on the next call).
+    # Pre-authenticate with the cached proxy challenge when available, and
+    # retry on 401/407 within the 5 s total budget and AUTH_RETRIES cap.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5.0
+    auth = _make_auth("BYE", target_uri, _proxy_challenge) if _proxy_challenge else None
+    auth_hdr = "Proxy-Authorization"
+    auth_tries, last_ch = 0, None
+    sent_cb = on_local_end
     try:
-        # Come le altre non-INVITE: su UDP ritrasmesso finché la targa risponde. Un
-        # BYE perso la lasciava occupata (486 al "Vedi esterno" successivo).
-        await _send_request(bye, cid, timeout=5, on_sent=on_local_end)
+        while call_state["call_id"] == cid:
+            rem = deadline - loop.time()
+            if rem <= 0:
+                break
+            # Come le altre non-INVITE: su UDP ritrasmesso finché la targa risponde.
+            resps = await _send_request(
+                _bye_msg(auth=auth, auth_hdr=auth_hdr), cid, timeout=rem, on_sent=sent_cb)
+            sent_cb = None
+            final = None
+            for r in resps:
+                code, hdrs, *_ = _parse(r)
+                if isinstance(code, int) and code >= 200:
+                    final = (code, hdrs)
+            if final is None:
+                _LOGGER.info("BYE senza risposta finale (call %s)", cid[:24])
+                break
+            code, hdrs = final
+            if code in (401, 407):
+                ch = (hdrs.get("www-authenticate" if code == 401 else "proxy-authenticate", "")
+                      or hdrs.get("proxy-authenticate", "") or hdrs.get("www-authenticate", ""))
+                if _retry_auth(ch, auth_tries, last_ch) and call_state["call_id"] == cid:
+                    auth_tries, last_ch = auth_tries + 1, ch
+                    auth_hdr = "Authorization" if code == 401 else "Proxy-Authorization"
+                    auth = _make_auth("BYE", target_uri, ch)
+                    _LOGGER.debug("Re-sending BYE with %s after %d", auth_hdr, code)
+                    continue
+                _LOGGER.info("BYE rifiutato (%d, call %s)", code, cid[:24])
+                break
+            _LOGGER.info("BYE risposta %d (call %s)", code, cid[:24])
+            break
     except Exception as e:  # noqa: BLE001
         # Connessione caduta (TLS cloud in riconnessione): la chiamata si chiude
         # comunque qui. Prima restava in_call per sempre, col media acceso, il timer
@@ -1705,7 +1767,7 @@ async def do_hangup(on_local_end=None):
 def _clear_call_state() -> None:
     call_state.update(call_id=None, from_tag=None, to_tag=None, remote_contact=None,
                       remote_sdp=None, original_target=None, route_set=None, local_sdp=None,
-                      silence_limit=None, incoming=None)
+                      silence_limit=None, incoming=None, info_unsupported=False)
 
 
 async def do_options(target=None):
@@ -1764,6 +1826,7 @@ pending_incoming = {
     "caller_uri": None, "caller_tag": None, "body": None,
     "sdp": None, "early": False, "resp": None,
     "contact": None, "route_set": None,   # remote target e route set del dialogo (UAS)
+    "info_unsupported": False,
 }
 _PENDING_INITIAL = dict(pending_incoming)  # what reset_state puts back
 
@@ -1836,6 +1899,9 @@ async def handle_incoming_invite(raw):
         # 486 e basta. Prima sovrascriveva lo squillo in corso (che restava senza
         # risposta finale) e, in chiamata, finiva in un 603: un 6xx fa annullare al
         # PBX la chiamata anche verso il Tab e gli altri telefoni (RFC 3261 §16.7).
+        _LOGGER.info("Incoming INVITE from %s refused (486 Busy Here): "
+                     "in_call=%s calling=%s ringing=%s",
+                     _angle_uri(from_hdr), in_call, calling, ringing())
         await send(f"SIP/2.0 486 Busy Here\r\n{via_block}To: {to_hdr};tag={_gen('')}\r\n"
                    f"From: {from_hdr}\r\nCall-ID: {cid}\r\nCSeq: {cseq}\r\n"
                    f"Content-Length: 0\r\n\r\n")
@@ -1852,7 +1918,7 @@ async def handle_incoming_invite(raw):
         active=True, cid=cid, branch=_via_branch(hdrs), from_hdr=from_hdr, to_hdr=to_hdr,
         cseq=cseq, via_block=via_block, my_tag=my_tag,
         caller_uri=caller_uri, caller_tag=caller_tag, body=body,
-        sdp=None, early=False,
+        sdp=None, early=False, info_unsupported=False,
         # RFC 3261 §12.1.1 (UAS): remote target = Contact dell'INVITE, route set =
         # i suoi Record-Route nell'ordine in cui stanno.
         contact=_contact_uri(hdrs) or caller_uri, route_set=_route_set(hdrs),
@@ -2020,6 +2086,7 @@ async def do_answer_incoming():
     call_state["local_sdp"] = sdp
     call_state["remote_sdp"] = None  # senza offerta nell'INVITE arriva con l'ACK
     call_state["incoming"] = True
+    call_state["info_unsupported"] = False
 
     if remote:
         call_state["remote_sdp"] = remote
@@ -2154,6 +2221,16 @@ async def handle_incoming_cancel(raw):
         # Solo il CANCEL dello squillo in corso: un altro annullerebbe il suo timer.
         elsewhere = _answered_elsewhere(hdrs)
         await broadcast("ring_ended", ANSWERED_ELSEWHERE if elsewhere else "Chiamata cancellata")
+    elif (known and in_call and call_state["call_id"] == cid
+          and _answered_elsewhere(hdrs)):
+        # Glare race: another device (e.g. indoor Tab) answered the ring and
+        # the proxy sent CANCEL (Reason: SIP;cause=200) on our exact branch
+        # while our 200 OK was already in flight. Close our call cleanly so HA
+        # does not stay stuck in_call for MAX_CALL_DURATION if no BYE follows.
+        # Forked duplicate-branch CANCELs have known=False and stay untouched.
+        _LOGGER.info("Incoming CANCEL (answered elsewhere) crossed our 200 OK "
+                     "for %s: hanging up", cid[:24])
+        _spawn(do_hangup(), "Glare CANCEL hangup failed")
 
 
 async def request_processor():

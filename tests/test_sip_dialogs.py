@@ -17,6 +17,8 @@ from custom_components.vimar_intercom import media_handler as mh
 from custom_components.vimar_intercom import runtime as R
 from custom_components.vimar_intercom import sip_client as sip
 
+_REAL_KEYFRAME = sip.send_keyframe_request
+
 
 def _risposta(req: str, code: int, reason: str, method: str | None = None, tag="tg", body="") -> str:
     hdr = dict(line.split(": ", 1) for line in req.split("\r\n\r\n")[0].split("\r\n")[1:] if ": " in line)
@@ -206,3 +208,151 @@ def test_update_riceve_200(rete, monkeypatch):
 
     asyncio.run(run())
     assert inviati and inviati[0].startswith("SIP/2.0 200 OK") and "CSeq: 8 UPDATE" in inviati[0]
+
+
+@pytest.mark.parametrize("code, chal_hdr, expected_auth_hdr", [
+    (407, 'Proxy-Authenticate: Digest realm="impianto.example", nonce="n-bye-1", qop="auth"',
+     "Proxy-Authorization:"),
+    (401, 'WWW-Authenticate: Digest realm="impianto.example", nonce="n-bye-2", qop="auth"',
+     "Authorization:"),
+])
+def test_bye_authenticates_on_407_and_401(rete, monkeypatch, code, chal_hdr, expected_auth_hdr):
+    """Cloud Flexisip challenges BYE with 407/401: do_hangup must retry with
+    Digest credentials instead of discarding the challenge and leaving the
+    entrance panel busy (486 on the next call)."""
+    inviati, on_send, _ = rete
+    monkeypatch.setattr(sip, "_proxy_challenge", None)
+    monkeypatch.setattr(R, "SIP_DOMAIN", "impianto.example")
+    monkeypatch.setattr(R, "SIP_USER", "60901")
+    monkeypatch.setattr(R, "SIP_PASSWORD", "segreto")
+    monkeypatch.setattr(R, "SIP_HA1", "0" * 32)
+    monkeypatch.setattr(sip, "in_call", True)
+    monkeypatch.setitem(sip.call_state, "call_id", "cid-bye-auth")
+    monkeypatch.setitem(sip.call_state, "from_tag", "ft")
+    monkeypatch.setitem(sip.call_state, "to_tag", "tt")
+    monkeypatch.setitem(sip.call_state, "original_target", "sip:55001@impianto.example")
+
+    def on_bye(m):
+        if expected_auth_hdr not in m:
+            hdr = dict(line.split(": ", 1) for line in m.split("\r\n\r\n")[0].split("\r\n")[1:] if ": " in line)
+            return [(f"SIP/2.0 {code} Auth Required\r\nVia: {hdr['Via']}\r\n"
+                     f"From: {hdr['From']}\r\nTo: {hdr['To']}\r\n"
+                     f"Call-ID: {hdr['Call-ID']}\r\nCSeq: {hdr['CSeq']}\r\n"
+                     f"{chal_hdr}\r\nContent-Length: 0\r\n\r\n")]
+        return [_risposta(m, 200, "OK")]
+
+    on_send["BYE"] = on_bye
+    local_ends = []
+    asyncio.run(sip.do_hangup(on_local_end=lambda: local_ends.append(1)))
+    byes = [m for m in inviati if m.startswith("BYE ")]
+    assert len(byes) == 2
+    assert expected_auth_hdr not in byes[0] and expected_auth_hdr in byes[1]
+    assert local_ends == [1], "on_local_end fires once on the initial BYE"
+    assert sip.call_state["call_id"] is None
+
+
+def test_info_501_suppresses_further_keyframe_requests_for_dialog(rete, monkeypatch):
+    """40517 cloud returns 501 Not Implemented to INFO picture_fast_update:
+    after the first 501/405, further requests are suppressed for that dialog."""
+    inviati, on_send, _ = rete
+    monkeypatch.setattr(sip, "send_keyframe_request", _REAL_KEYFRAME)
+    monkeypatch.setattr(sip, "in_call", True)
+    monkeypatch.setitem(sip.call_state, "call_id", "cid-501")
+    monkeypatch.setitem(sip.call_state, "from_tag", "ft")
+    monkeypatch.setitem(sip.call_state, "to_tag", "tt")
+    monkeypatch.setitem(sip.call_state, "original_target", "sip:55001@impianto.example")
+    monkeypatch.setitem(sip.call_state, "info_unsupported", False)
+    on_send["INFO"] = lambda m: [_risposta(m, 501, "Not Implemented")]
+
+    async def scenario():
+        await sip.send_keyframe_request()
+        assert sip.call_state["info_unsupported"] is True
+        await sip.send_keyframe_request()
+        await sip.send_keyframe_request()
+
+    asyncio.run(scenario())
+    assert len([m for m in inviati if m.startswith("INFO ")]) == 1
+
+    # Also verify early-dialog 405 suppression on local UDP.
+    inviati.clear()
+    monkeypatch.setattr(R, "USE_LOCAL_UDP", True)
+    monkeypatch.setattr(sip, "in_call", False)
+    monkeypatch.setitem(sip.call_state, "call_id", None)
+    monkeypatch.setitem(sip.pending_incoming, "active", True)
+    monkeypatch.setitem(sip.pending_incoming, "early", True)
+    monkeypatch.setitem(sip.pending_incoming, "cid", "cid-early-405")
+    monkeypatch.setitem(sip.pending_incoming, "caller_uri", "sip:55001@impianto.example")
+    monkeypatch.setitem(sip.pending_incoming, "caller_tag", "ct")
+    monkeypatch.setitem(sip.pending_incoming, "my_tag", "mt")
+    monkeypatch.setitem(sip.pending_incoming, "contact", "sip:55001@10.0.0.5")
+    monkeypatch.setitem(sip.pending_incoming, "route_set", None)
+    monkeypatch.setitem(sip.pending_incoming, "info_unsupported", False)
+    on_send["INFO"] = lambda m: [_risposta(m, 405, "Method Not Allowed")]
+
+    async def scenario_early():
+        await sip.send_keyframe_request()
+        assert sip.pending_incoming["info_unsupported"] is True
+        await sip.send_keyframe_request()
+
+    asyncio.run(scenario_early())
+    assert len([m for m in inviati if m.startswith("INFO ")]) == 1
+
+
+def test_glare_cancel_answered_elsewhere_hangs_up_call(rete, monkeypatch):
+    """CANCEL (Reason: SIP;cause=200) on the exact branch we just answered
+    (glare crossing our 200 OK) hangs up cleanly instead of leaving HA stuck
+    in_call; a forked duplicate branch CANCEL leaves the call up."""
+    inviati, on_send, _ = rete
+    on_send["BYE"] = lambda m: [_risposta(m, 200, "OK")]
+    monkeypatch.setattr(sip, "in_call", True)
+    monkeypatch.setitem(sip.call_state, "call_id", "cid-glare")
+    monkeypatch.setitem(sip.call_state, "from_tag", "my-tag")
+    monkeypatch.setitem(sip.call_state, "to_tag", "panel-tag")
+    monkeypatch.setitem(sip.call_state, "original_target", "sip:55001@impianto.example")
+    monkeypatch.setitem(sip.pending_incoming, "active", False)
+    monkeypatch.setitem(sip.pending_incoming, "cid", "cid-glare")
+    monkeypatch.setitem(sip.pending_incoming, "branch", "z9hG4bKreal")
+
+    def cancel(branch: str) -> str:
+        return (
+            "CANCEL sip:60901@10.0.0.2 SIP/2.0\r\n"
+            f"Via: SIP/2.0/TLS 1.2.3.4;branch={branch}\r\n"
+            "From: <sip:55001@x>;tag=panel-tag\r\n"
+            "To: <sip:60901@x>\r\n"
+            "Call-ID: cid-glare\r\n"
+            "CSeq: 1 CANCEL\r\n"
+            'Reason: SIP;cause=200;text="Call completed elsewhere"\r\n'
+            "Content-Length: 0\r\n\r\n"
+        )
+
+    async def scenario():
+        # Forked duplicate branch: 481, call stays up.
+        await sip.handle_incoming_cancel(cancel("z9hG4bKdup"))
+        await asyncio.sleep(0.02)
+        assert sip.in_call is True
+        # Matching branch we just answered: 200 + BYE hangup.
+        await sip.handle_incoming_cancel(cancel("z9hG4bKreal"))
+        await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())
+    assert sip.in_call is False
+    assert any(m.startswith("BYE ") for m in inviati)
+
+
+def test_busy_incoming_invite_logs_486_at_info(rete, monkeypatch, caplog):
+    inviati, _, _ = rete
+    monkeypatch.setattr(sip, "in_call", True)
+    monkeypatch.setitem(sip.call_state, "call_id", "other-call")
+    inv = (
+        "INVITE sip:60901@10.0.0.2 SIP/2.0\r\n"
+        "Via: SIP/2.0/TLS 1.2.3.4;branch=z9hG4bKbusy\r\n"
+        "From: <sip:55001@x>;tag=p1\r\n"
+        "To: <sip:60901@x>\r\n"
+        "Call-ID: cid-busy\r\n"
+        "CSeq: 1 INVITE\r\n"
+        "Content-Length: 0\r\n\r\n"
+    )
+    with caplog.at_level("INFO", logger=sip._LOGGER.name):
+        asyncio.run(sip.handle_incoming_invite(inv))
+    assert inviati and inviati[0].startswith("SIP/2.0 486 Busy Here")
+    assert "486 Busy Here" in caplog.text
