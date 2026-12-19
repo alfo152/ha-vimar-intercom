@@ -34,7 +34,13 @@ announced over mDNS `_eipvdes._tcp.local.`).
 | Digest realm | the **cloud domain** from the QR (`cdomain`), not `domain` |
 | Calls | **only** through the cloud relay |
 | Media | **SRTP**, `RTP/SAVP` with `a=crypto AES_CM_128_HMAC_SHA1_80` |
-| Video | H.264 Baseline level 3.1, 320x240 |
+| Video | H.264 Baseline level 3.1: **320x240 @ 15 fps** on outgoing views (honours `b=AS:256`), **720x576 @ 25 fps (~1.5 Mbit/s, ~165 pkt/s)** on incoming ground-floor rings (ignores `b=AS:256` in our answer) |
+
+Because outgoing views and incoming rings on the same 40517 panel produce two
+different H.264 resolutions and frame rates, cached SPS/PPS parameter sets are
+stored per `(panel, direction)` (`<panel>` for outgoing views, `<panel>:ring`
+for incoming rings) so the two streams never poison each other's
+`sprop-parameter-sets`.
 
 ### Why the local network is not enough
 
