@@ -265,4 +265,13 @@ def test_ring_and_outgoing_view_sps_are_isolated_per_panel(monkeypatch):
         assert vp2.sps_pps_of("55001", incoming=False) == (sps_view, pps_view)
         assert vp2.sps_pps_of("55001", incoming=True) == (sps_ring, pps_ring)
 
+        # /av SDP must use own_only=True so a first 720x576 ring on another
+        # panel never embeds a 320x240 outgoing view's sprop-parameter-sets.
+        vp2.set_panel("55001", incoming=True)
+        with open(av_stream._write_av_sdp()) as f:
+            assert f"sprop-parameter-sets={b64(sps_ring)},{b64(pps_ring)}" in f.read()
+        vp2.set_panel("55999", incoming=True)
+        with open(av_stream._write_av_sdp()) as f:
+            assert "sprop-parameter-sets=" not in f.read()
+
     asyncio.run(s())

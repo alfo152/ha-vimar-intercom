@@ -58,7 +58,10 @@ def test_l_sdp_di_ffmpeg_porta_sps_e_pps(tmp_path, monkeypatch):
     """SPS/PPS già visti vanno nell'SDP: ffmpeg decodifica dal primo IDR, non da quello
     che li porta in banda (~8 s sulla 40515, oltre la chiamata)."""
     from custom_components.vimar_intercom import media_handler as media
-    monkeypatch.setattr(media, "video_proto", type("V", (), {"sps_pps": lambda self: (bytes([0x67, 0x42]), bytes([0x68, 0xCE]))})())
+    monkeypatch.setattr(
+        media, "video_proto",
+        type("V", (), {"sps_pps": lambda self, own_only=False: (bytes([0x67, 0x42]), bytes([0x68, 0xCE]))})(),
+    )
     assert "sprop-parameter-sets=Z0I=,aM4=" in Path(av_stream._write_av_sdp()).read_text()
 
 

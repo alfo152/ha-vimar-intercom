@@ -712,3 +712,27 @@ def test_ssrc_restart_fences_prior_sequence_space_against_reordering(monkeypatch
     tap._send(_voice(500, 80000, ssrc=0x2222))
     assert tap.late_dropped == 1
     assert len(tap._sock.sent) == before
+
+
+def test_stap_a_clears_extension_padding_and_marker_bits():
+    """Synthesized STAP-A must have clean V=2/P=0/X=0/CC=0 and M=0 even when
+    the template packet carried extension, padding, CSRC, or marker bits."""
+    # V=2, P=1, X=1, CC=1 -> 0xB1; M=1, PT=97 -> 0xE1
+    template = struct.pack("!BBHII", 0xB1, 0xE1, 42, 9000, 0x1234) + b"\x00" * 20
+    pkt = hkm._stap_a(SPS, PPS, template)
+    assert pkt[0] == 0x80
+    assert pkt[1] == 97
+    assert struct.unpack_from("!HII", pkt, 2) == (42, 9000, 0x1234)
+    assert hkm._nal_types(pkt) == [7, 8]
+
+
+def test_nal_types_and_gop_has_keyframe_handle_extensions_and_padding(monkeypatch):
+    """RTP packets with X=1 header extensions and P=1 padding must still be
+    recognized as IDR frames, and truncated extensions must be ignored."""
+    ext = struct.pack("!HH", 0xBEDE, 1) + b"\x00\x00\x00\x00"  # 8-byte extension
+    idr_start = struct.pack("!BBHII", 0xB0, 96, 1, 9000, 1) + ext + b"\x7c\x85\xaa\xbb" + b"\x00\x02"
+    idr_end = struct.pack("!BBHII", 0xB0, 0x80 | 96, 2, 9000, 1) + ext + b"\x7c\x45\xcc\xdd" + b"\x00\x02"
+    assert hkm._nal_types(idr_start) == [5]
+    assert hkm._nal_types(struct.pack("!BBHII", 0x90, 96, 3, 9000, 1) + b"\xbe\xde") == []
+    monkeypatch.setattr(media, "video_proto", FakeVideoProto([idr_start, idr_end]))
+    assert hkm.gop_has_keyframe() is True

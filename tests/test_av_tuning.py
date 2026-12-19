@@ -47,7 +47,7 @@ class FakeVideo:
         self.av_rtp = None
         self.replayed = 0
 
-    def sps_pps(self):
+    def sps_pps(self, own_only=False):
         return None
 
     def replay_gop(self):

@@ -139,12 +139,14 @@ Every ffmpeg input is a local SDP file with a random name (mode 0600), read with
 `-localaddr 127.0.0.1`: without it ffmpeg 8.1 binds the RTCP port of an SDP input on every address.
 
 Video, re-encoded (the default). ffmpeg decodes the panel's video (`-max_delay 40000`, concealing lost
-packets) and re-encodes it with a keyframe every second, honouring the tightest resolution, frame-rate
-(`-fpsmax`) and bitrate (`-b:v`/`-maxrate`/`-bufsize`) negotiated across active views without
-duplicating frames from slower sources or overrunning on 25 fps 720x576 incoming rings. Mid-stream
-HomeKit `reconfigure_stream` calls and RTCP `TMMBR` bandwidth requests replace the shared encoder
-seamlessly (migrating live views without blackout, rate-limited against bursts). One encoder per call,
-shared by all views, started at the ring when early media is available. `media_handler`'s video
+packets; inbound panel RTP is normalized to PT 96 with continuous SSRC/sequence across relay switches)
+and re-encodes it with a keyframe every second, honouring the tightest resolution, frame-rate (a VFR
+`select` filter with `-fps_mode passthrough`, so slow streams are never duplicated) and bitrate
+(`-b:v`/`-maxrate`/`-bufsize`) negotiated across active views without overrunning on 25 fps 720x576
+incoming rings. Mid-stream HomeKit `reconfigure_stream` calls and RTCP `TMMBR` bandwidth requests
+replace the shared encoder seamlessly (waiting for the replacement's first keyframe and replaying its
+SPS+PPS+IDR so live views switch with zero blackout, rate-limited against bursts). One encoder per
+call, shared by all views, started at the ring when early media is available. `media_handler`'s video
 protocol is one per hub and serves every call, so the end of a call (or a new ring) is what retires
 the encoder: the next visitor never gets the previous one's picture, and no encoder starts once the
 call has no video.

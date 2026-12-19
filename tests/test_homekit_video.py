@@ -461,3 +461,75 @@ def test_a_new_stream_before_any_packet_went_out_starts_at_our_base(rig):
     run(dv.on_live, panel(40, 7000, P1, marker=True, ssrc=0x22222222))
     rtp, _ = received()
     assert len(rtp) == 1 and ts(rtp[0]) == dv._ts_base
+
+
+def test_reordered_packet_before_ssrc_switch_never_reuses_srtp_seq(rig):
+    """A late reordered packet right before an SSRC switch must not pull
+    _last_seq/_last_ts backwards, or _follow_new_stream reuses already-encrypted
+    SRTP sequence numbers (AES-CTR IV reuse + libsrtp replay drops)."""
+    dv, received, run, *_ = rig
+    run(dv.begin, BACKLOG, [])                      # panel seq 100..105, ts 9000..21000
+    run(dv.on_live, panel(106, 27000, P1, marker=True))
+    # Late fragment of frame 9000 arrives out of order just before SSRC switch.
+    run(dv.on_live, panel(99, 9000, SPS))
+    # Now panel switches to a new SSRC.
+    run(dv.on_live, panel(1, 500, SPS, ssrc=0x22222222))
+    run(dv.on_live, panel(2, 500, PPS, ssrc=0x22222222))
+    rtp, _ = received()
+    seqs = [seq(p) for p in rtp]
+    # Every sequence number emitted to the phone is unique (zero SRTP IV reuse),
+    # and the new SSRC continues strictly past the highest seq emitted before it.
+    assert len(seqs) == len(set(seqs)), f"reused SRTP sequence numbers: {seqs}"
+    old_max_seq = seq(rtp[6])                       # panel 106 (highest before switch)
+    new_first_seq = seq(rtp[8])                     # new SSRC seq 1
+    assert (new_first_seq - old_max_seq) & 0xFFFF == 1
+    assert (ts(rtp[8]) - ts(rtp[6])) & 0xFFFFFFFF == 6000
+
+
+def test_rr_cumulative_lost_handles_signed_24bit_negative(rig):
+    """RFC 3550 §6.4.1 cumulative_lost is a signed 24-bit integer (negative on
+    duplicate packets), not an unsigned 16-million count."""
+    dv, _received, _run, phone, ours, loop = rig
+    neg3 = (-3).to_bytes(3, "big", signed=True)
+    block = struct.pack("!IB", SSRC, 0) + neg3 + struct.pack("!IIII", 100, 90, 0, 0)
+    rr = struct.pack("!BBHI", 0x81, 201, 7, 0x5555) + block
+    phone.sendto(dv.phone_rtcp.protect(rr), ours)
+    loop.run_until_complete(asyncio.sleep(0.05))
+    assert dv.stats["rr_cumulative_lost"] == -3
+
+
+def test_rtp_payload_strips_padding_and_rejects_malformed_extension():
+    """DirectVideo.rtp_payload must strip P=1 padding and reject truncated X=1
+    extensions or zero-length padding instead of forwarding garbage."""
+    padded = struct.pack("!BBHII", 0xA0, 96, 1, 9000, 1) + b"\x41\xaa\xbb" + b"\x00\x00\x03"
+    assert video.rtp_payload(padded) == b"\x41\xaa\xbb"
+    zero_pad = struct.pack("!BBHII", 0xA0, 96, 1, 9000, 1) + b"\x41\xaa\x00"
+    assert video.rtp_payload(zero_pad) == b""
+    trunc_ext = struct.pack("!BBHII", 0x90, 96, 1, 9000, 1) + b"\xbe\xde"
+    assert video.rtp_payload(trunc_ext) == b""
+
+
+def test_udp_oserror_does_not_crash_direct_video(rig):
+    """Transient OSError on sendto must not crash RTP, SR, NACK, or BYE."""
+    dv, _received, run, *_ = rig
+
+    class BrokenTr:
+        def sendto(self, _d, _a):
+            raise OSError("network unreachable")
+
+        def close(self):
+            pass
+
+    real_tr = dv._tr
+    dv._tr = BrokenTr()
+    try:
+        dv._sent[10] = b"pkt"
+        dv._last_ts = 9000
+        dv._last_wall = 1.0
+        dv._send(panel(1, 9000, P1), 9000, 11)
+        assert dv._last_seq == 11, "SRTP sequence still advanced on OSError"
+        dv._send_sr()
+        dv._on_nack(struct.pack("!HH", 10, 0))
+        dv.send_bye()
+    finally:
+        dv._tr = real_tr

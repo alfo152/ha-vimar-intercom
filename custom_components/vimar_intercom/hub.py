@@ -195,6 +195,11 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         self._keyframe_task: asyncio.Task | None = None
         media.request_keyframe = self._request_keyframe  # pacchetto video perso
         self._auto_called = False
+        # True when a viewer (HomeKit) answered an incoming ring for viewers
+        # and then closed while another viewer (e.g. /av) was still watching:
+        # once the last viewer disconnects, stream_closed hangs up cleanly
+        # instead of leaving the call open until the 5-minute safety cap.
+        self._answered_for_viewers = False
         self._auto_gen = 0  # which auto-call is the current one (_do_auto_call)
         # A panel call waiting to be tried again (_call_panel): the line is
         # free for 2 s, but a call is coming, for /av and for a new view.
@@ -565,6 +570,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # (→ 486 dalla targa ancora occupata → un altro auto-call al retry).
         busy = self._busy_now
         if self._was_busy and not busy:
+            self._answered_for_viewers = False
             self._auto_ended_at = self._dialog_ended_at = time.monotonic()
             self._video_ended()
         self._was_busy = busy
@@ -785,25 +791,39 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # Anche mentre collega (calling): chi apre la camera e la richiude prima
         # della risposta (il cloud ci mette anche 15 s) lasciava la chiamata aperta
         # senza spettatori fino al tetto di 5 minuti. do_hangup allora annulla.
-        if self._stream_viewers == 0 and self._auto_called and self._busy_now:
+        if (self._stream_viewers == 0
+                and (self._auto_called or self._answered_for_viewers)
+                and self._busy_now):
+            if self._hangup_task and not self._hangup_task.done():
+                self._hangup_task.cancel()
             self._hangup_task = asyncio.create_task(self._delayed_hangup())
 
     def should_hang_up_for_viewers(self, answered_for_them: bool = False) -> bool:
         """The last viewer is gone: does that end the call?
 
         True with no viewer left, on an auto-call still up, or on a call the
-        caller answered for its viewers (``answered_for_them``). A HomeKit view
-        uses it to hang up at once instead of after STREAM_HANGUP_DELAY."""
+        caller answered for its viewers (``answered_for_them``). If another
+        viewer (e.g. /av) is still watching when a HomeKit view leaves, record
+        ``_answered_for_viewers`` so ``stream_closed`` hangs up once that last
+        viewer disconnects too."""
         if self._stream_viewers:
+            if answered_for_them and self._busy_now:
+                self._answered_for_viewers = True
             return False
-        return answered_for_them or bool(self._auto_called and self._busy_now)
+        return bool(
+            (answered_for_them or self._auto_called or self._answered_for_viewers)
+            and self._busy_now
+        )
 
     async def _delayed_hangup(self):
         try:
             await asyncio.sleep(STREAM_HANGUP_DELAY)
-            if self._stream_viewers == 0 and self._auto_called and self._busy_now:
-                _LOGGER.info("No viewers, hanging up auto-call")
+            if (self._stream_viewers == 0
+                    and (self._auto_called or self._answered_for_viewers)
+                    and self._busy_now):
+                _LOGGER.info("No viewers, hanging up viewer call")
                 self._auto_called = False
+                self._answered_for_viewers = False
                 # From here the hang-up runs to the end. A view opening now
                 # cancels this task, and that used to cut the BYE half way:
                 # in_call stayed true, the panel stayed busy (486 on the next
@@ -1079,6 +1099,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         locally raises, as before.
         """
         self._auto_called = False  # chiusa da noi: niente riaggancio automatico
+        self._answered_for_viewers = False
         self._explicit_gen += 1   # a panel call waiting for its retry is not retried
         self._cancel_call_timeout()
         ended = asyncio.Event()

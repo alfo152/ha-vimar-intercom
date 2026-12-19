@@ -73,21 +73,22 @@ def parameter_sets(panel_uri: str | None = None) -> tuple[bytes | None, bytes | 
 
 def _nal_types(rtp: bytes) -> list[int]:
     """NAL unit types carried by one RTP packet (inside a STAP-A too)."""
-    if len(rtp) < 13:
+    bounds = media.rtp_payload_bounds(rtp)
+    if bounds is None:
         return []
-    hlen = 12 + (rtp[0] & 0x0F) * 4
-    if len(rtp) <= hlen:
-        return []
-    first = rtp[hlen] & 0x1F
+    payload = rtp[bounds[0]:bounds[1]]
+    first = payload[0] & 0x1F
     if first == 28:  # FU-A: only the start fragment names the NAL
-        if len(rtp) > hlen + 1 and rtp[hlen + 1] & 0x80:
-            return [rtp[hlen + 1] & 0x1F]
+        if len(payload) > 1 and payload[1] & 0x80:
+            return [payload[1] & 0x1F]
         return []
     if first == 24:  # STAP-A
-        types, i = [], hlen + 1
-        while i + 2 < len(rtp):
-            size = int.from_bytes(rtp[i:i + 2], "big")
-            types.append(rtp[i + 2] & 0x1F)
+        types, i = [], 1
+        while i + 2 < len(payload):
+            size = int.from_bytes(payload[i:i + 2], "big")
+            if size == 0 or i + 2 + size > len(payload):
+                break
+            types.append(payload[i + 2] & 0x1F)
             i += 2 + size
         return types
     return [first]
@@ -98,11 +99,16 @@ def _stap_a(sps: bytes, pps: bytes, template: bytes) -> bytes:
 
     The panel does not always put the SPS in the same group as the keyframe;
     without it the phone has nothing to decode until a group that has one.
-    The header is copied from the group's first packet (same seq, timestamp
-    and SSRC), so the sequence stays consistent.
+    The header copies seq, timestamp, SSRC, and payload type from the group's
+    first packet, while clearing CSRC/X/P and Marker so the synthetic STAP-A
+    never carries leftover extension/padding flags or marks end-of-frame.
+    Callers that feed both prefix and group to an RTP receiver shift the prefix
+    sequence number right before ``group[0]`` (see ``DirectVideo.begin`` and
+    ``Transcoder.begin``).
     """
     hdr = bytearray(template[:12])
-    hdr[0] &= 0xF0  # no CSRC in what we build
+    hdr[0] = 0x80       # V=2, P=0, X=0, CC=0
+    hdr[1] &= 0x7F      # M=0 (SPS/PPS precedes the access unit's last packet)
     nri = max(sps[0] & 0x60, pps[0] & 0x60)
     payload = bytes([nri | 24])
     for nal in (sps, pps):
@@ -140,16 +146,17 @@ def gop_has_keyframe() -> bool:
     """
     started = False
     for rtp in _gop_in_sequence_order():
-        if len(rtp) < 13:
+        bounds = media.rtp_payload_bounds(rtp)
+        if bounds is None:
             continue
-        hlen = 12 + (rtp[0] & 0x0F) * 4
-        if len(rtp) <= hlen + 1:
-            continue
-        if rtp[hlen] & 0x1F != 28:            # single NAL or STAP-A
+        payload = rtp[bounds[0]:bounds[1]]
+        if payload[0] & 0x1F != 28:            # single NAL or STAP-A
             if 5 in _nal_types(rtp):
                 return True
             continue
-        fu = rtp[hlen + 1]
+        if len(payload) < 2:
+            continue
+        fu = payload[1]
         if fu & 0x1F != 5:
             continue
         if fu & 0x80:

@@ -388,9 +388,9 @@ def test_nal_types_of_a_packet_with_no_payload():
 
 
 def test_transcoder_honors_negotiated_bitrate_scale_fps_and_40ms_max_delay(monkeypatch):
-    """Verify Transcoder passes negotiated scale, -fpsmax, VBV bitrate, 40 ms
-    -max_delay, and omits hard-coded :fps=15 from -x264-params (which caused
-    1.67x bitrate overrun on 25 fps 720x576 rings)."""
+    """Verify Transcoder passes negotiated scale, VFR select + -fps_mode passthrough,
+    VBV bitrate, 40 ms -max_delay, and omits hard-coded :fps=15 from -x264-params
+    (preventing both 25 fps ring bitrate overrun and slow-stream frame duplication)."""
     import asyncio
 
     seen = {}
@@ -411,8 +411,8 @@ def test_transcoder_honors_negotiated_bitrate_scale_fps_and_40ms_max_delay(monke
     asyncio.run(scenario())
     args = seen["args"]
     assert args[args.index("-max_delay") + 1] == "40000"
-    assert args[args.index("-fpsmax") + 1] == "20"
-    assert "-fps_mode" not in args
+    assert args[args.index("-fps_mode") + 1] == "passthrough"
+    assert "-fpsmax" not in args
     assert args[args.index("-b:v") + 1] == "132k"
     assert args[args.index("-maxrate") + 1] == "132k"
     assert args[args.index("-bufsize") + 1] == "132k"
@@ -420,7 +420,100 @@ def test_transcoder_honors_negotiated_bitrate_scale_fps_and_40ms_max_delay(monke
     x264 = args[args.index("-x264-params") + 1]
     assert x264 == "repeat-headers=1:slices=1" and "fps=" not in x264
     vf = args[args.index("-vf") + 1]
+    assert "select='isnan(prev_selected_t)+lt(t,prev_selected_t)+gte(t-prev_selected_t,0.9/20)'" in vf
     assert "min(iw,480)" in vf and "min(ih,360)" in vf and "force_divisible_by=2" in vf
+
+
+def test_transcoder_normalizes_pt_and_ssrc_and_shifts_prefix_seq():
+    """Panels like 40507 send PT=97, synthesized STAP-A prefixes copy gop[0]'s
+    seq, and B2BUA relays switch SSRC mid-call: Transcoder must normalize to
+    PT=96, place prefix right before gop[0], and keep SSRC/seq/ts continuous."""
+    sent: list[bytes] = []
+    t = tc.Transcoder(None, None)
+    t._feed.close()
+    t._feed = type("F", (), {"sendto": lambda _self, p, _addr: sent.append(p)})()
+    idr_start = bytes([0x80, 97]) + struct.pack("!HII", 100, 9000, 0x1111) + b"\x7c\x85" + b"\xaa" * 10
+    idr_end = bytes([0x80, 0x80 | 97]) + struct.pack("!HII", 101, 9000, 0x1111) + b"\x7c\x45" + b"\xbb" * 10
+    # Prefix copies gop[0]'s seq (100) just like homekit_media._stap_a does.
+    prefix = bytes([0x80, 97]) + struct.pack("!HII", 100, 9000, 0x1111) + b"\x78\x00\x02\x67\x42"
+    t._backlog_fn = lambda: ([prefix], [idr_start, idr_end])
+    t.begin()
+    # Mid-call SSRC switch on PT=98
+    after_switch = bytes([0x80, 0x80 | 98]) + struct.pack("!HII", 5, 100, 0x2222) + b"\x41\x00"
+    t.feed(after_switch)
+
+    assert len(sent) == 4
+    assert all((p[1] & 0x7F) == 96 for p in sent), "all packets rewritten to SDP PT 96"
+    assert [struct.unpack_from("!H", p, 2)[0] for p in sent] == [99, 100, 101, 102]
+    assert len({struct.unpack_from("!I", p, 8)[0] for p in sent}) == 1, "single SSRC to ffmpeg"
+    assert struct.unpack_from("!I", sent[-1], 4)[0] == 12000, "timestamp advances cleanly on SSRC swap"
+
+
+def test_transcoder_start_stops_proc_on_bind_timeout_and_cleans_sdp_on_cancel(monkeypatch):
+    """If ffmpeg never binds its UDP port, start() stops it and returns False;
+    if cancelled while write_sdp runs, the temp SDP file is still unlinked."""
+    import asyncio
+    import os
+    import threading
+
+    class HungProc(FakeSdpFfmpeg):
+        def __init__(self):
+            super().__init__()
+            self.stopped = False
+
+        def terminate(self):
+            self.stopped = True
+            super().terminate()
+
+    proc = HungProc()
+
+    async def spawn(*_a, **_kw):
+        return proc
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _port: False)
+    monkeypatch.setattr(tc, "BIND_TIMEOUT", 0.04)
+
+    async def bind_timeout_case():
+        t = tc.Transcoder(None, None)
+        ok = await t.start(lambda: ([], []))
+        await t.stop()
+        return ok
+
+    assert asyncio.run(bind_timeout_case()) is False
+    assert proc.stopped
+
+    # Cancel during write_sdp: file must be unlinked once executor finishes.
+    release = threading.Event()
+    written = []
+    real_write = tc.write_sdp
+
+    def slow_write(prefix, text):
+        release.wait(2)
+        path = real_write(prefix, text)
+        written.append(path)
+        return path
+
+    monkeypatch.setattr(tc, "write_sdp", slow_write)
+
+    async def cancel_case():
+        t = tc.Transcoder(None, None)
+        task = asyncio.create_task(t.start(lambda: ([], [])))
+        await asyncio.sleep(0.03)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        release.set()
+        for _ in range(100):
+            if written and not os.path.exists(written[0]):
+                break
+            await asyncio.sleep(0.01)
+        await t.stop()
+
+    asyncio.run(cancel_case())
+    assert written and not os.path.exists(written[0])
 
 
 def test_frame_delay_adapts_to_25fps_ring_timestamps(monkeypatch):

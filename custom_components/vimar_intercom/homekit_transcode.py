@@ -30,10 +30,13 @@ import struct
 import time
 from collections import OrderedDict
 
+from . import media_handler as media
+from .av_stream import AvRtp
 from .homekit_audio import (
     LOOPBACK_INPUT,
     _Datagrams,
     _unlink,
+    _unlink_when_written,
     ffmpeg_binary,
     free_udp_port,
     is_rtcp,
@@ -87,15 +90,17 @@ JPEG_MAX = 1024 * 1024
 
 def _nal_types(packet: bytes) -> list[int]:
     """The NAL types of an H.264 RTP packet, including those inside STAP-A."""
-    hlen = 12 + (packet[0] & 0x0F) * 4
-    if len(packet) <= hlen:
+    bounds = media.rtp_payload_bounds(packet)
+    if bounds is None:
         return []
-    payload = packet[hlen:]
+    payload = packet[bounds[0]:bounds[1]]
     t = payload[0] & 0x1F
     if t == 24:
         out, i = [], 1
         while i + 2 < len(payload):
             size = int.from_bytes(payload[i:i + 2], "big")
+            if size == 0 or i + 2 + size > len(payload):
+                break
             out.append(payload[i + 2] & 0x1F)
             i += 2 + size
         return out
@@ -137,9 +142,11 @@ class EncodedGop:
         self.packets.append(packet)
         if self.has_keyframe or 5 not in types:
             return
-        hlen = 12 + (packet[0] & 0x0F) * 4
-        payload = packet[hlen:]
-        if (payload[0] & 0x1F) == 28:
+        bounds = media.rtp_payload_bounds(packet)
+        if bounds is None:
+            return
+        payload = packet[bounds[0]:bounds[1]]
+        if (payload[0] & 0x1F) == 28 and len(payload) >= 2:
             fu = payload[1]
             if fu & 0x80:
                 self._idr_open = True
@@ -169,6 +176,11 @@ class Transcoder:
         self.max_fps = max(MIN_FPS, min(MAX_FPS, int(max_fps)))
         self._in_port = 0
         self._sdp = ""
+        # Normalize inbound panel RTP to PT 96 and keep SSRC/seq/ts continuous
+        # across B2BUA leg switches (matching /av's AvRtp): panels like 40507
+        # negotiate PT 97 on incoming rings, which ffmpeg's PT-96 SDP silently
+        # dropped, and mid-call SSRC switches stalled ffmpeg with "too late".
+        self._in_rtp = AvRtp(3000)
         self._feed = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._feed.setblocking(False)
         self._out_tr: asyncio.DatagramTransport | None = None
@@ -245,9 +257,29 @@ class Transcoder:
                "a=rtpmap:96 H264/90000\r\n"
                f"a=framerate:{PANEL_FPS}\r\n"
                f"a=fmtp:96 packetization-mode=1{sprop}\r\n")
-        self._sdp = await loop.run_in_executor(
+        # Shielded: cancellation while the executor writes the temp SDP must
+        # still unlink the file instead of leaking it in /tmp.
+        written = loop.run_in_executor(
             None, write_sdp, "vimar_intercom_transcode_", sdp)
-        scale_vf = (
+        try:
+            self._sdp = await asyncio.shield(written)
+        except asyncio.CancelledError:
+            written.add_done_callback(_unlink_when_written)
+            raise
+        # True VFR cap + downscale-only filter:
+        # - select drops frames arriving faster than max_fps (e.g. 25 fps ring
+        #   capped for a 15 fps HomeHub view) without ever duplicating frames
+        #   when the panel runs slower or stalls (e.g. 8 fps). The 0.9 factor
+        #   absorbs +-10% RTP timestamp jitter so a 15 fps source at max_fps=15
+        #   keeps every frame, and lt(t,prev_selected_t) resets cleanly on a
+        #   timestamp wrap.
+        # - -fps_mode passthrough preserves exact panel RTP timestamps so x264
+        #   VFR VBV stays on target across both 15 fps views and 25 fps rings
+        #   (ffmpeg 8.1's -fpsmax runs CFR and duplicates slow streams; the old
+        #   hard-coded :fps=15 overran 25 fps rings by 1.67x to 520-750 kbit/s).
+        video_vf = (
+            f"select='isnan(prev_selected_t)+lt(t,prev_selected_t)"
+            f"+gte(t-prev_selected_t,0.9/{self.max_fps})',"
             f"scale='min(iw,{self.max_width})':'min(ih,{self.max_height})'"
             ":force_original_aspect_ratio=decrease:force_divisible_by=2"
         )
@@ -266,16 +298,10 @@ class Transcoder:
             # stream. The photo and passive stream decoders already run this way.
             "-threads", "1",
             *LOOPBACK_INPUT, "-i", self._sdp,
-            "-an", "-vf", scale_vf,
+            "-an", "-vf", video_vf,
             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
             "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-            # Cap output frame rate to the negotiated max_fps without ever
-            # duplicating frames from a slower source (e.g. 15 fps panel when
-            # iOS negotiates 30 fps). Leaving :fps= out of -x264-params keeps
-            # x264 in VFR timestamp-aware VBV mode: previously hard-coding
-            # :fps=15 with -fps_mode passthrough against a 25 fps 720x576 ring
-            # made x264 overrun by 25/15 (520-750 kbit/s, 10-14 KB IDR bursts).
-            "-fpsmax", str(self.max_fps),
+            "-fps_mode", "passthrough",
             # Keyframes by time, not by count: the panel frame rate fluctuates.
             "-force_key_frames", f"expr:gte(t,n_forced*{KEYFRAME_SECONDS})",
             "-g", str(self.max_fps * 2), "-sc_threshold", "0", "-bf", "0",
@@ -310,7 +336,8 @@ class Transcoder:
                 return False
             await asyncio.sleep(0.02)
             waited += 0.02
-        if not self.running:
+        if not self.running or not port_bound(self._in_port):
+            await stop_ffmpeg(self._proc)
             return False
         self._backlog_fn, self._on_ready = backlog_fn, on_ready
         if defer:
@@ -329,14 +356,30 @@ class Transcoder:
         if self._ready:
             return
         prefix, gop = self._backlog_fn()
-        for pkt in list(prefix) + list(gop):
+        prefix_list, gop_list = list(prefix), list(gop)
+        if prefix_list and gop_list and len(gop_list[0]) >= 12:
+            # Synthesized SPS/PPS prefix packets copy gop[0]'s sequence number
+            # (see homekit_media._stap_a). Place them immediately before gop[0]
+            # in sequence space so ffmpeg's RTP demuxer does not drop gop[0]
+            # (the IDR FU-A start fragment) as a duplicate sequence number.
+            first_seq = struct.unpack_from("!H", gop_list[0], 2)[0]
+            shifted = []
+            for i, pkt in enumerate(prefix_list):
+                if len(pkt) >= 12:
+                    p = bytearray(pkt)
+                    struct.pack_into("!H", p, 2, (first_seq - len(prefix_list) + i) & 0xFFFF)
+                    shifted.append(bytes(p))
+                else:
+                    shifted.append(pkt)
+            prefix_list = shifted
+        for pkt in prefix_list + gop_list:
             self._send(pkt)
         self._ready = True
         if self._on_ready:
             self._on_ready()    # anchor to the live stream, at the same instant
         _LOGGER.info(
             "Transcoding started (%d panel packets, max %dx%d@%dfps %dk)",
-            len(prefix) + len(gop), self.max_width, self.max_height,
+            len(prefix_list) + len(gop_list), self.max_width, self.max_height,
             self.max_fps, self.max_bitrate)
 
     async def _read_pictures(self, stdout) -> None:
@@ -372,13 +415,14 @@ class Transcoder:
             self._send(packet)
 
     def _send(self, packet: bytes) -> None:
+        out = self._in_rtp.fix(packet, 96) if len(packet) >= 12 else packet
         try:
-            self._feed.sendto(packet, ("127.0.0.1", self._in_port))
+            self._feed.sendto(out, ("127.0.0.1", self._in_port))
             self.stats["in"] += 1
         except OSError:
             return
-        if len(packet) >= 12:
-            ts = struct.unpack_from("!I", packet, 4)[0]
+        if len(out) >= 12:
+            ts = struct.unpack_from("!I", out, 4)[0]
             if self._in_first_ts is None:
                 self._in_first_ts = ts
             rel = (ts - self._in_first_ts) & 0xFFFFFFFF

@@ -87,3 +87,33 @@ def test_stream_opened_settles_after_ring_answered_elsewhere(monkeypatch):
 
     assert asyncio.run(main()) == (False, False, True)
     assert calls == [None]
+
+
+def test_answered_ring_hangs_up_when_last_other_viewer_leaves(monkeypatch):
+    """If HomeKit answers a ring while /av is also open and HomeKit closes first,
+    the hub remembers _answered_for_viewers and hangs up once /av disconnects."""
+    h = hub_mod.VimarIntercomHub()
+    monkeypatch.setattr(h, "_touch", lambda: None)
+    monkeypatch.setattr(hub_mod, "STREAM_HANGUP_DELAY", 0.01)
+    monkeypatch.setattr(hub_mod.sip, "in_call", True, raising=False)
+    monkeypatch.setattr(hub_mod.sip, "calling", False, raising=False)
+    hung_up = []
+
+    async def fake_hangup():
+        hung_up.append(True)
+
+    monkeypatch.setattr(hub_mod.sip, "do_hangup", fake_hangup)
+
+    async def main():
+        # Both /av and HomeKit open (2 viewers); HomeKit closes first -> 1 viewer left.
+        h._stream_viewers = 1
+        assert not h.should_hang_up_for_viewers(answered_for_them=True)
+        assert h._answered_for_viewers is True
+        # Now /av closes -> 0 viewers left -> delayed hangup triggers.
+        await h.stream_closed()
+        assert h._hangup_task is not None
+        await h._hangup_task
+
+    asyncio.run(main())
+    assert hung_up == [True]
+    assert h._answered_for_viewers is False

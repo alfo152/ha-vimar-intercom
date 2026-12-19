@@ -33,7 +33,8 @@ import struct
 import time
 from collections import OrderedDict
 
-from .homekit_audio import _MASK32, _Datagrams, is_rtcp
+from . import media_handler as media
+from .homekit_audio import _MASK32, _Datagrams, _signed16, _signed32, is_rtcp
 from .srtp import SRTCPContext, SRTPContext
 
 _LOGGER = logging.getLogger(__name__)
@@ -56,11 +57,9 @@ _RTCP_NAMES = {200: "SR", 201: "RR", 202: "SDES", 203: "BYE", 204: "APP",
 
 
 def rtp_payload(packet: bytes) -> bytes:
-    """The payload of an RTP packet, skipping CSRC and extension."""
-    hlen = 12 + (packet[0] & 0x0F) * 4
-    if packet[0] & 0x10 and len(packet) >= hlen + 4:
-        hlen += 4 + struct.unpack_from("!H", packet, hlen + 2)[0] * 4
-    return packet[hlen:]
+    """The payload of an RTP packet, skipping CSRC, extension and padding."""
+    bounds = media.rtp_payload_bounds(packet)
+    return b"" if bounds is None else packet[bounds[0]:bounds[1]]
 
 
 def _seq(packet: bytes) -> int:
@@ -235,10 +234,23 @@ class DirectVideo:
         if our_seq is None:
             our_seq = (_seq(packet) + self._seq_off) & 0xFFFF
         payload = rtp_payload(packet)
+        if not payload:
+            return
         rtp = (bytes([0x80, (packet[1] & 0x80) | self._pt])
                + struct.pack("!HII", our_seq, our_ts, self._ssrc) + payload)
         srtp = self._srtp.protect(rtp)
-        self._tr.sendto(srtp, self._phone)
+        # Track the HIGHEST emitted seq/ts monotonically: a late reordered
+        # packet arriving right before an SSRC switch must never pull _last_seq
+        # backwards, or _follow_new_stream would reuse already-encrypted SRTP
+        # sequence numbers (AES-CTR IV reuse + libsrtp replay drops on the new
+        # SPS/PPS/IDR) and _sender_report would jump backwards.
+        if self._last_seq is None or _signed16(our_seq - self._last_seq) > 0:
+            self._last_seq = our_seq
+        try:
+            self._tr.sendto(srtp, self._phone)
+        except OSError as err:
+            _LOGGER.debug("HomeKit: video RTP send failed: %s", err)
+            return
         if not self.stats["packets"] and self.on_first_packet:
             try:
                 self.on_first_packet()
@@ -249,9 +261,9 @@ class DirectVideo:
             self._sent.popitem(last=False)
         self.stats["packets"] += 1
         self.stats["octets"] += len(payload)
-        self._last_ts = our_ts
-        self._last_seq = our_seq
-        self._last_wall = time.time()
+        if self._last_ts is None or _signed32(our_ts - self._last_ts) >= 0:
+            self._last_ts = our_ts
+            self._last_wall = time.time()
 
     def _sender_report(self) -> bytes:
         now = time.time()
@@ -266,7 +278,11 @@ class DirectVideo:
         # Only once a packet went out: the report maps our RTP clock to the
         # wall clock, and before that there is nothing to map it from.
         if self._tr is not None and self._last_ts is not None:
-            self._tr.sendto(self._srtcp.protect(self._sender_report()), self._phone)
+            try:
+                self._tr.sendto(self._srtcp.protect(self._sender_report()), self._phone)
+            except OSError as err:
+                _LOGGER.debug("HomeKit: video RTCP SR send failed: %s", err)
+                return
             self._sr_sent = True
 
     async def _sr_loop(self) -> None:
@@ -320,7 +336,11 @@ class DirectVideo:
                     continue
                 self.stats["nack_we_had"] += 1
                 if self._tr is not None:
-                    self._tr.sendto(packet, self._phone)
+                    try:
+                        self._tr.sendto(packet, self._phone)
+                    except OSError as err:
+                        _LOGGER.debug("HomeKit: video NACK resend failed: %s", err)
+                        continue
                     self.stats["retransmitted"] += 1
             if self.stats["nack_lost"] <= len(lost):
                 _LOGGER.info("HomeKit: the phone lost %s", lost)
@@ -364,7 +384,10 @@ class DirectVideo:
             if struct.unpack_from("!I", packet, off)[0] != self._ssrc:
                 continue
             self.stats["rr_fraction_lost"] = packet[off + 4]
-            self.stats["rr_cumulative_lost"] = int.from_bytes(packet[off + 5:off + 8], "big")
+            # RFC 3550 §6.4.1: 24-bit signed two's-complement cumulative lost
+            # (can be negative when duplicate packets arrive).
+            self.stats["rr_cumulative_lost"] = int.from_bytes(
+                packet[off + 5:off + 8], "big", signed=True)
             jitter = struct.unpack_from("!I", packet, off + 12)[0]
             self.stats["rr_jitter_max"] = max(self.stats["rr_jitter_max"], jitter)
 
@@ -372,7 +395,10 @@ class DirectVideo:
         """RTCP BYE (RFC 3550 §6.6): "this stream has ended"."""
         if self._tr is not None:
             bye = struct.pack("!BBHI", 0x81, 203, 1, self._ssrc)
-            self._tr.sendto(self._srtcp.protect(bye), self._phone)
+            try:
+                self._tr.sendto(self._srtcp.protect(bye), self._phone)
+            except OSError:
+                pass
 
     async def stop(self) -> None:
         if self._sr_task:

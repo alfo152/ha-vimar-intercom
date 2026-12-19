@@ -275,12 +275,10 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
 
         if (rtp[1] & 0x7F) != 0:  # not PCMU
             return
-        cc = rtp[0] & 0x0F
-        hlen = 12 + cc * 4
-        if rtp[0] & 0x10 and len(rtp) >= hlen + 4:  # header extension: non è voce
-            hlen += 4 + struct.unpack_from('!H', rtp, hlen + 2)[0] * 4
-        if len(rtp) <= hlen:
+        bounds = rtp_payload_bounds(rtp)
+        if bounds is None:
             return
+        hlen, end = bounds
         # Forward decrypted RTP to AV ffmpeg port (only while ffmpeg is up)
         if self.forward_av:
             try:
@@ -293,10 +291,7 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
                 sink(rtp)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Audio RTP sink failed")
-        end = len(rtp) - (rtp[-1] if rtp[0] & 0x20 else 0)  # RTP padding is not voice
         payload = rtp[hlen:end]
-        if not payload:
-            return
         self.pkt_count += 1
         if self.pkt_count == 1:
             _LOGGER.info("First %s audio from %s (%dB)",
@@ -559,19 +554,13 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                           self.pkt_count, len(rtp), self._srtp_ok, self._srtp_fail,
                           self._nal_count, self._nal_types)
 
-        # Parse RTP header
-        cc = rtp[0] & 0x0F
-        hlen = 12 + cc * 4
-        seq = struct.unpack_from('!H', rtp, 2)[0]
-        # Check for extension header
-        if rtp[0] & 0x10:
-            if len(rtp) < hlen + 4:
-                return
-            ext_len = struct.unpack_from('!H', rtp, hlen + 2)[0]
-            hlen += 4 + ext_len * 4
-        if len(rtp) <= hlen:
+        # Parse RTP header (validating CSRC, X=1 extension, and P=1 padding)
+        bounds = rtp_payload_bounds(rtp)
+        if bounds is None:
             return
-        self._reorder(seq, struct.unpack_from('!I', rtp, 8)[0], rtp[hlen:], rtp)
+        hlen, end = bounds
+        seq = struct.unpack_from('!H', rtp, 2)[0]
+        self._reorder(seq, struct.unpack_from('!I', rtp, 8)[0], rtp[hlen:end], rtp)
 
     def _forward_av(self, rtp):
         try:
