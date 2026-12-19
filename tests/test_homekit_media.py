@@ -569,3 +569,95 @@ def test_the_audio_tap_attaches_once_and_cleans_up(monkeypatch):
     assert proto.rtp_sinks == [] and not os.path.exists(path)
     tap._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     tap.close()                                    # twice: the file is already gone
+
+
+def test_out_of_order_cloud_packets_keep_their_sequence_spacing(monkeypatch):
+    """Over the cloud relay ~37% of audio packets arrive out of order.
+    AudioTap used to overwrite the sequence number monotonically in arrival
+    order, hiding the reordering from ffmpeg's RTP jitter buffer and feeding
+    backwards timestamps directly into libopus."""
+    tap = _tap(monkeypatch)
+    for seq in (10, 12, 11, 13):
+        tap._send(_voice(seq, seq * 160))
+    stamps = [struct.unpack_from("!HI", p, 2) for _at, p in tap._sock.sent]
+    s0, t0 = stamps[0]
+    rel_seqs = [(s - s0) & 0xFFFF for s, _ in stamps]
+    rel_ts = [(t - t0) & 0xFFFFFFFF for _, t in stamps]
+    assert rel_seqs == [0, 2, 1, 3], "panel sequence spacing preserved so ffmpeg can reorder"
+    assert rel_ts == [0, 320, 160, 480]
+    # Sorted by emitted sequence number (what ffmpeg's RTP jitter buffer does),
+    # timestamps are strictly monotonic.
+    ordered_ts = [t for _, t in sorted(zip(rel_seqs, rel_ts, strict=True))]
+    assert ordered_ts == [0, 160, 320, 480]
+
+
+def test_reordered_packets_right_after_silence_keep_their_slots(monkeypatch):
+    """When voice resumes after silence with packet N+1 arriving just before N,
+    re-anchoring leaves slot N open instead of pushing N behind the silence."""
+    tap = _tap(monkeypatch)
+    for n in range(5):
+        tap._send(_voice(n, n * 160))
+    # Force a silence fill after a 0.3 s gap.
+    tap._last_audio = time.monotonic() - (hkm.AudioTap.FILL_AFTER + 0.1)
+    tap._last_at = time.monotonic() - 0.3
+    tap._fill_once()
+    assert tap.filled == 1
+    sil_seq, sil_ts = struct.unpack_from("!HI", tap._sock.sent[-1][1], 2)
+    # First packet after silence is 1 slot ahead of fill_end, then the slot
+    # right at fill_end arrives out of order.
+    slots_to_fill_end = ((tap._fill_end - tap._offset) & 0xFFFFFFFF) // 160
+    tap._send(_voice(slots_to_fill_end + 1, (slots_to_fill_end + 1) * 160))
+    tap._send(_voice(slots_to_fill_end, slots_to_fill_end * 160))
+    assert tap.late_dropped == 0
+    s_hi, t_hi = struct.unpack_from("!HI", tap._sock.sent[-2][1], 2)
+    s_lo, t_lo = struct.unpack_from("!HI", tap._sock.sent[-1][1], 2)
+    assert (s_lo - sil_seq) & 0xFFFF == 1
+    assert (s_hi - sil_seq) & 0xFFFF == 2
+    assert (t_hi - t_lo) & 0xFFFFFFFF == 160
+    assert (t_lo - sil_ts) & 0xFFFFFFFF == 160
+
+
+def test_late_packet_behind_silence_sequence_fence_is_dropped(monkeypatch):
+    """A packet whose sequence falls behind silence already sent is dropped,
+    and after MAX_SEQ_JUMP healthy packets the 16-bit fence retires so a
+    22-minute wraparound never trips it."""
+    tap = _tap(monkeypatch)
+    tap._send(_voice(10, 10 * 160))
+    tap._last_audio = time.monotonic() - (hkm.AudioTap.FILL_AFTER + 0.1)
+    tap._last_at = time.monotonic() - 0.3
+    tap._fill_once()
+    # Anchor voice right at fill_end using panel seq 20, then send seq 19 with a
+    # timestamp at fill_end (simulating mismatched panel seq/ts behind silence).
+    fill_panel_ts = (tap._fill_end - tap._offset) & 0xFFFFFFFF
+    tap._send(_voice(20, fill_panel_ts))
+    before = len(tap._sock.sent)
+    tap._send(_voice(19, fill_panel_ts))
+    assert tap.late_dropped == 1 and len(tap._sock.sent) == before
+    # Advance past MAX_SEQ_JUMP packets: fence clears cleanly.
+    for i in range(1, hkm.AudioTap.MAX_SEQ_JUMP + 5):
+        tap._send(_voice(20 + i, fill_panel_ts + i * 160))
+    assert tap._fill_seq_end is None
+
+
+def test_large_panel_seq_jump_on_same_ssrc_resyncs(monkeypatch):
+    """A B2BUA leg switch jumping sequence numbers without changing SSRC
+    re-anchors the sequence offset instead of stalling ffmpeg."""
+    tap = _tap(monkeypatch)
+    tap._send(_voice(10, 1600))
+    s0 = struct.unpack_from("!H", tap._sock.sent[-1][1], 2)[0]
+    tap._send(_voice(10 + hkm.AudioTap.MAX_SEQ_JUMP + 100, 1760))
+    s1 = struct.unpack_from("!H", tap._sock.sent[-1][1], 2)[0]
+    assert (s1 - s0) & 0xFFFF == 1
+
+
+def test_rtp_padding_is_stripped_in_audio_tap(monkeypatch):
+    """Padded PCMU packets must not emit trailing padding bytes with P=0."""
+    tap = _tap(monkeypatch)
+    padded = struct.pack("!BBHII", 0xA0, 0, 1, 160, 0x1234) + (b"\x10" * 160) + b"\x00\x00\x03"
+    tap._send(padded)
+    assert len(tap._sock.sent) == 1
+    assert tap._sock.sent[0][1][12:] == b"\x10" * 160
+    # Padding-only packet is ignored.
+    pad_only = struct.pack("!BBHII", 0xA0, 0, 2, 320, 0x1234) + b"\x00\x02"
+    tap._send(pad_only)
+    assert len(tap._sock.sent) == 1

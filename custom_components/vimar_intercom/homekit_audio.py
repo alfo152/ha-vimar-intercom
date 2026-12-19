@@ -47,7 +47,25 @@ LOOPBACK_INPUT = ("-localaddr", "127.0.0.1")
 # ─── RTP helpers ────────────────────────────────────────────────────
 
 
+# NTP epoch offset (1900 → 1970) and audio RTCP Sender Report cadence.
+# Mirrors DirectVideo (homekit_video.py): without audio SRs iOS / HomeHub has
+# no wall-clock NTP↔RTP mapping for the audio stream and cannot lip-sync it
+# against the video stream's SRs.
+_NTP_EPOCH = 2208988800
+SR_INTERVAL = 2.0
+
 _MASK32 = 0xFFFFFFFF
+
+
+def _rtp_payload_len(packet: bytes) -> int:
+    """Payload length of an RTP packet (skipping CSRC, extension and padding)."""
+    if len(packet) < 12:
+        return 0
+    hlen = 12 + (packet[0] & 0x0F) * 4
+    if packet[0] & 0x10 and len(packet) >= hlen + 4:
+        hlen += 4 + struct.unpack_from("!H", packet, hlen + 2)[0] * 4
+    end = len(packet) - (packet[-1] if packet[0] & 0x20 else 0)
+    return max(0, end - hlen)
 
 
 def _signed32(value: int) -> int:
@@ -217,9 +235,14 @@ class AudioBridge:
         # Timestamps: to the phone at the negotiated rate, to the decoder at 48 kHz.
         self._to_phone_clock = TimestampScaler(rate_hz, OPUS_RTP_CLOCK)
         self._to_decoder_clock = TimestampScaler(OPUS_RTP_CLOCK, rate_hz)
+        # State for periodic audio RTCP Sender Reports (RFC 3550 §6.4.1).
+        self._last_rtp_ts: int | None = None
+        self._last_rtp_wall = 0.0
+        self._tx_octets = 0
+        self._sr_sent = False
         self.encoder_port = 0
         self.stats = {"to_phone": 0, "from_phone": 0, "auth_fail": 0, "replayed": 0,
-                      "pcm_frames": 0}
+                      "pcm_frames": 0, "sr_sent": 0}
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -363,12 +386,45 @@ class AudioBridge:
             self._ssrc = struct.unpack_from("!I", data, 8)[0]
         packet = self._to_phone_clock(data)
         self._phone_tr.sendto(self._tx.protect(bytes(packet)), self._phone_addr)
+        self._last_rtp_ts = struct.unpack_from("!I", packet, 4)[0]
+        self._last_rtp_wall = time.time()
+        self._tx_octets += _rtp_payload_len(packet)
         if not self.stats["to_phone"] and self.on_first_audio:
             try:
                 self.on_first_audio()
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("HomeKit: first-audio callback failed")
         self.stats["to_phone"] += 1
+        if not self._sr_sent:
+            # First audio SR goes out immediately after the first RTP packet,
+            # then every SR_INTERVAL so iOS can lip-sync audio with DirectVideo.
+            self._send_sr()
+            self._track(self._sr_loop())
+
+    def _sender_report(self) -> bytes:
+        """RTCP SR (RFC 3550 §6.4.1) on the phone's negotiated audio clock."""
+        now = time.time()
+        rtp_now = (self._last_rtp_ts + int((now - self._last_rtp_wall) * self._rate)) & _MASK32
+        frac = int((now % 1) * (1 << 32)) & _MASK32
+        return struct.pack(
+            "!BBHIIIIII", 0x80, 200, 6, self._ssrc,
+            (int(now) + _NTP_EPOCH) & _MASK32, frac, rtp_now,
+            self.stats["to_phone"] & _MASK32, self._tx_octets & _MASK32,
+        )
+
+    def _send_sr(self) -> None:
+        if self._phone_tr is not None and self._ssrc is not None and self._last_rtp_ts is not None:
+            self._phone_tr.sendto(self._tx_rtcp.protect(self._sender_report()), self._phone_addr)
+            self._sr_sent = True
+            self.stats["sr_sent"] += 1
+
+    async def _sr_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(SR_INTERVAL)
+                self._send_sr()
+        except asyncio.CancelledError:
+            pass
 
     def _from_phone(self, data: bytes, addr) -> None:
         """Phone → street: the answering person's voice."""

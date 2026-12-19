@@ -153,6 +153,46 @@ class TestToThePhone:
         first.close()
         intruder.close()
 
+    def test_sender_report_goes_out_with_first_audio_and_tracks_phone_clock(self, bridge_rig):
+        """Audio RTCP SRs give iOS / HomeHub the NTP↔RTP mapping needed to
+        lip-sync street audio with DirectVideo's SRs."""
+        loop, bridge, phone, _ours, _talk, pump = bridge_rig
+        enc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        enc.sendto(rtp(1, 48000 * 3, payload=b"strada", ssrc=0xCAFE),
+                   ("127.0.0.1", bridge.encoder_port))
+        pump()
+        first_pkt, _ = phone.recvfrom(2048)
+        second_pkt, _ = phone.recvfrom(2048)
+        assert not audio.is_rtcp(first_pkt), "RTP packet leaves before its SR"
+        assert audio.is_rtcp(second_pkt)
+        sr = srtp.SRTCPContext(KEY).unprotect(second_pkt)
+        assert sr is not None and sr[1] == 200
+        sr_ssrc, ntp_sec, _ntp_frac, sr_rtp_ts, pkt_cnt, oct_cnt = struct.unpack_from("!IIIIII", sr, 4)
+        assert sr_ssrc == 0xCAFE
+        assert ntp_sec > audio._NTP_EPOCH
+        assert abs(audio._signed32(sr_rtp_ts - 16000 * 3)) < 16000
+        assert pkt_cnt == 1 and oct_cnt == len(b"strada")
+        assert bridge.stats["sr_sent"] == 1
+        enc.close()
+
+    def test_sender_report_repeats_periodically(self, bridge_rig, monkeypatch):
+        loop, bridge, phone, _ours, _talk, pump = bridge_rig
+        monkeypatch.setattr(audio, "SR_INTERVAL", 0.04)
+        enc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        enc.sendto(rtp(1, 48000, payload=b"voce"), ("127.0.0.1", bridge.encoder_port))
+        pump(0.15)
+        assert bridge.stats["sr_sent"] >= 3
+        enc.close()
+
+    def test_rtp_payload_len_skips_csrc_extension_and_padding(self):
+        # 12B hdr + 4B CSRC + 8B ext (1 word) + 5B payload + 3B padding = 32B
+        hdr = bytes([0xB1, 110]) + struct.pack("!HII", 1, 0, 1)
+        csrc = b"\x00\x00\x00\x01"
+        ext = b"\xbe\xde\x00\x01" + b"\x11\x22\x33\x44"
+        pkt = hdr + csrc + ext + b"abcde" + b"\x00\x00\x03"
+        assert audio._rtp_payload_len(pkt) == 5
+        assert audio._rtp_payload_len(b"short") == 0
+
 
 class TestFromThePhone:
     """The direction that Home Assistant's bridge lacked entirely."""

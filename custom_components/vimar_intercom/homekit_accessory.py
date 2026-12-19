@@ -810,9 +810,15 @@ class VimarDoorbell(Camera):
         cmd = [
             ffmpeg_binary(), "-hide_banner", "-nostats", "-loglevel", "warning",
             "-protocol_whitelist", "file,udp,rtp",
-            # 40 ms instead of ffmpeg's 100 ms default per lost packet: every
-            # relay loss used to stall the audio.
-            "-fflags", "+genpts", "-max_delay", "40000",
+            # The input SDP declares PCMU/8000 explicitly; skipping probing
+            # removes ~60 ms of startup latency on every view, matching the
+            # talk decoder and transcoder.
+            "-analyzeduration", "0", "-probesize", "32",
+            # 60 ms matches RTPAudioProtocol.REORDER_MAX (3 packets): rescues
+            # cloud relay reordering up to 3 slots (20-43 ms measured) once
+            # AudioTap preserves panel sequence numbers, with 0 ms added delay
+            # when packets arrive in order.
+            "-fflags", "+genpts", "-max_delay", "60000",
             *LOOPBACK_INPUT, "-i", tap.sdp_path,
             *(["-f", "lavfi", "-i", "color=c=black:s=320x240:r=5"] if not direct else []),
             *black_video,

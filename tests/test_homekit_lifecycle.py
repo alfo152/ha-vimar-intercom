@@ -775,6 +775,9 @@ def test_the_views_ffmpeg_reads_the_tap_on_loopback_only(acc, monkeypatch):
     args = cmds[0]
     i = args.index("/tmp/x.sdp")
     assert args[i - 3:i] == ("-localaddr", "127.0.0.1", "-i")
+    assert args[args.index("-analyzeduration") + 1] == "0"
+    assert args[args.index("-probesize") + 1] == "32"
+    assert args[args.index("-max_delay") + 1] == "60000"
     _close(a, info)
 
 

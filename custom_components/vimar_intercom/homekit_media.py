@@ -213,16 +213,32 @@ _PCMU_RATE = 8000
 _SLOT = 0.02            # one PCMU packet, 160 samples
 
 
+def _signed16(value: int) -> int:
+    value &= 0xFFFF
+    return value - 0x10000 if value & 0x8000 else value
+
+
 class AudioTap:
     """The panel's audio for one HomeKit view: RTP to a local port, and an SDP
     that the view's ffmpeg opens.
 
-    Plain PCMU (payload type 0, 8 kHz), with the tap's own sequence, SSRC and
-    clock. When the panel sends no audio (the ring preview: early media
+    Plain PCMU (payload type 0, 8 kHz), with the tap's own SSRC and continuous
+    timeline. When the panel sends no audio (the ring preview: early media
     carries video only) the tap sends silence instead: without an audio stream
     coming in, the phone sends nothing when Talk is pressed, and answering on
     Talk never happens. Each view has its own port and file, so a view that
     is closing never takes a new one with it.
+
+    Sequence numbers preserve the panel's relative spacing instead of stamping
+    a monotonic counter in arrival order. ``AudioTap`` taps ``audio_proto``
+    ahead of ``RTPAudioProtocol._reorder``, and Vimar's cloud relay reorders
+    roughly a third of audio packets by 1-2 slots (~20-40 ms). Stamping a
+    monotonic sequence number onto out-of-order timestamps made ffmpeg's RTP
+    demuxer believe the packets were already ordered and feed backwards
+    timestamps straight into ``libopus`` (``Queue input is backward in time``,
+    corrupting >60% of Opus timestamps on ffmpeg 8.1). Preserving sequence
+    spacing lets ffmpeg's ``-max_delay`` jitter buffer reorder packets cleanly
+    before encoding, while leaving in-order packets with zero added delay.
 
     Timestamps follow time, not only the payload length. The panel's packets
     keep the panel's own spacing (a packet lost upstream leaves its gap), the
@@ -238,6 +254,10 @@ class AudioTap:
     #: The panel's clock moved this far from ours: its stream restarted.
     RESYNC_AHEAD = _PCMU_RATE          # 1 s
     RESYNC_BEHIND = 10 * _PCMU_RATE    # 10 s
+    #: A panel sequence jump larger than this on the same SSRC (5 s at 20 ms)
+    #: is a discontinuity (e.g. B2BUA leg switch), not packet reordering:
+    #: re-anchor our sequence offset so ffmpeg does not stall waiting for it.
+    MAX_SEQ_JUMP = 250
     _SILENCE = b"\xff" * 160
 
     def __init__(self) -> None:
@@ -250,7 +270,10 @@ class AudioTap:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._dest = ("127.0.0.1", self.port)
         self._attached = False
-        self._seq = random.randrange(1 << 16)
+        # Strictly one past the highest sequence number emitted so far (mod 2^16),
+        # so silence fill and stream resyncs always stay ahead of live packets.
+        self._next_seq = random.randrange(1 << 16)
+        self._seq_offset: int | None = None
         self._ssrc = random.randrange(1, 1 << 32)
         # Our clock: the timestamp of the newest packet sent and when it left.
         self._last_ts = random.randrange(1 << 32)
@@ -258,8 +281,10 @@ class AudioTap:
         # Panel timestamp → ours, while the panel's audio flows.
         self._offset: int | None = None
         self._panel_ssrc: int | None = None
-        # Where the last silence we sent ends, on our clock.
+        # Where the last silence we sent ends, on our clock and sequence space.
         self._fill_end: int | None = None
+        self._fill_seq_end: int | None = None
+        self._filled_since_audio = False
         self._last_audio = 0.0
         self._filler: asyncio.Task | None = None
         self.filled = 0
@@ -273,9 +298,17 @@ class AudioTap:
         slots = max(1, round((now - self._last_at) / _SLOT))
         return (self._last_ts + slots * 160) & _MASK32
 
-    def _emit(self, payload: bytes, ts: int, now: float) -> None:
-        header = struct.pack("!BBHII", 0x80, 0, self._seq, ts, self._ssrc)
-        self._seq = (self._seq + 1) & 0xFFFF
+    def _emit(self, payload: bytes, ts: int, now: float, seq: int | None = None) -> None:
+        if seq is None:
+            seq = self._next_seq
+        header = struct.pack("!BBHII", 0x80, 0, seq & 0xFFFF, ts, self._ssrc)
+        if _signed16(seq - self._next_seq) >= 0:
+            self._next_seq = (seq + 1) & 0xFFFF
+            if (self._fill_seq_end is not None
+                    and _signed16(self._next_seq - self._fill_seq_end) > self.MAX_SEQ_JUMP):
+                # Well past the silence boundary: retire the 16-bit sequence
+                # fence before a 21.8-minute wraparound could trip it.
+                self._fill_seq_end = None
         if self._last_at is None or _signed32(ts - self._last_ts) > 0:
             self._last_ts, self._last_at = ts, now
         try:
@@ -290,9 +323,12 @@ class AudioTap:
         hlen = 12 + (rtp[0] & 0x0F) * 4
         if rtp[0] & 0x10 and len(rtp) >= hlen + 4:  # header extension
             hlen += 4 + int.from_bytes(rtp[hlen + 2:hlen + 4], "big") * 4
-        if len(rtp) <= hlen:
+        # Strip RTP padding before emitting our clean header (P=0), matching
+        # RTPAudioProtocol.datagram_received.
+        end = len(rtp) - (rtp[-1] if rtp[0] & 0x20 else 0)
+        if end <= hlen:
             return
-        panel_ts, ssrc = struct.unpack_from("!II", rtp, 4)
+        panel_seq, panel_ts, ssrc = struct.unpack_from("!HII", rtp, 2)
         now = time.monotonic()
         self._last_audio = now
         ts = None
@@ -306,12 +342,38 @@ class AudioTap:
                 self.late_dropped += 1
                 return
         if ts is None:
-            # First packet, after a restart: the panel's clock from here on is
-            # tied to ours at this moment.
+            # First packet, or after a restart: tie both the panel's clock and
+            # its sequence space to ours at this moment.
             ts = self._now_ts(now)
             self._offset = (ts - panel_ts) & _MASK32
             self._panel_ssrc = ssrc
-        self._emit(rtp[hlen:], ts, now)
+            self._seq_offset = (self._next_seq - panel_seq) & 0xFFFF
+            self._fill_seq_end = None
+            self._filled_since_audio = False
+            seq = self._next_seq
+        else:
+            if self._filled_since_audio or self._seq_offset is None:
+                # Silence filled the gap on our sequence counter while panel
+                # packets were lost or delayed. Re-anchor the sequence offset
+                # ahead of the silence, leaving exact slots open if packet N+1
+                # arrives right before packet N at the edge of the silence fill.
+                slots_ahead = (
+                    min(50, max(0, _signed32(ts - self._fill_end) // 160))
+                    if self._fill_end is not None else 0
+                )
+                self._seq_offset = (self._next_seq + slots_ahead - panel_seq) & 0xFFFF
+                self._filled_since_audio = False
+            seq = (panel_seq + self._seq_offset) & 0xFFFF
+            if abs(_signed16(seq - self._next_seq)) > self.MAX_SEQ_JUMP:
+                # Sequence discontinuity on the same SSRC: re-anchor cleanly.
+                self._seq_offset = (self._next_seq - panel_seq) & 0xFFFF
+                self._fill_seq_end = None
+                seq = self._next_seq
+            elif self._fill_seq_end is not None and _signed16(seq - self._fill_seq_end) < 0:
+                # Sequence falls behind silence already sent to ffmpeg.
+                self.late_dropped += 1
+                return
+        self._emit(rtp[hlen:end], ts, now, seq=seq)
 
     def _fill_once(self) -> None:
         now = time.monotonic()
@@ -320,6 +382,8 @@ class AudioTap:
         ts = self._now_ts(now)
         self._emit(self._SILENCE, ts, now)
         self._fill_end = (ts + len(self._SILENCE)) & _MASK32
+        self._fill_seq_end = self._next_seq
+        self._filled_since_audio = True
         self.filled += 1
 
     async def _fill(self) -> None:
