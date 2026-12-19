@@ -34,6 +34,38 @@ async def broadcast(msg_type, msg):
         await _broadcast(msg_type, msg)
 
 
+def rtp_payload_bounds(packet: bytes) -> tuple[int, int] | None:
+    """Return ``(start, end)`` of the RTP payload, or ``None`` if malformed/empty.
+
+    Validates fixed header, CSRC list, optional header extension (X=1, RFC 3550
+    §5.3.1), and optional trailing padding (P=1, RFC 3550 §5.1). Rejects
+    truncated extensions and invalid padding lengths (0 or overlapping the
+    header) so callers never slice with a negative end index or pass raw
+    extension/padding bytes into audio or H.264 decoders.
+    """
+    n = len(packet)
+    if n < 12:
+        return None
+    hlen = 12 + (packet[0] & 0x0F) * 4
+    if hlen > n:
+        return None
+    if packet[0] & 0x10:  # X=1: 4-byte extension header + 32-bit word payload
+        if n < hlen + 4:
+            return None
+        hlen += 4 + int.from_bytes(packet[hlen + 2:hlen + 4], "big") * 4
+        if hlen > n:
+            return None
+    end = n
+    if packet[0] & 0x20:  # P=1: last byte is padding length (including itself)
+        pad = packet[-1]
+        if pad == 0 or hlen + pad > n:
+            return None
+        end = n - pad
+    if end <= hlen:
+        return None
+    return hlen, end
+
+
 # ─── G.711 μ-law codec ──────────────────────────────────────────────
 
 def _build_ulaw_decode_table():

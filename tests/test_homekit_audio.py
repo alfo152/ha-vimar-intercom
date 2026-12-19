@@ -69,6 +69,12 @@ class TestClockConversion:
     def test_rtcp_is_recognised(self):
         assert audio.is_rtcp(bytes([0x81, 200]) + bytes(10))   # SR
         assert audio.is_rtcp(bytes([0x81, 201]) + bytes(10))   # RR
+        assert audio.is_rtcp(bytes([0x81, 207]) + bytes(10))   # RFC 3611 XR (iOS)
+        assert audio.is_rtcp(bytes([0x80, 192]) + bytes(10))   # RFC 5761 lower bound
+        assert audio.is_rtcp(bytes([0x80, 223]) + bytes(10))   # RFC 5761 upper bound
+        assert not audio.is_rtcp(rtp(1, 0, pt=0))
+        assert not audio.is_rtcp(rtp(1, 0, pt=0, marker=True))
+        assert not audio.is_rtcp(rtp(1, 0, pt=96, marker=True))
         assert not audio.is_rtcp(rtp(1, 0, pt=110))
         assert not audio.is_rtcp(rtp(1, 0, pt=110, marker=True))
 
@@ -1062,3 +1068,169 @@ def test_port_bound_sees_a_taken_port():
         assert audio.port_bound(s.getsockname()[1])
     port = audio.free_udp_port()
     assert not audio.port_bound(port)
+
+
+class TestAudioBridgeHardening:
+    """Regression tests for talk keepalive timing, bidirectional SSRC jumps,
+    bind-timeout cleanup, UDP OSError resilience, and background task logging."""
+
+    def test_keep_talk_alive_sleeps_only_remaining_interval(self, monkeypatch):
+        """Voice ending just after the keepalive task starts must still get a
+        keepalive at ~TALK_KEEPALIVE_S, not 2 * TALK_KEEPALIVE_S (~10 s)."""
+        monkeypatch.setattr(audio, "TALK_KEEPALIVE_S", 0.08)
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            await bridge.start()
+            sent_at: list[float] = []
+            proc = object()
+            bridge._talk_proc = proc
+            bridge._talk_ready = True
+            bridge._talk_ssrc = 0x1234
+            bridge._talk_next_seq = 1
+            bridge._talk_last_ts = 960
+            t0 = time.monotonic()
+            bridge._talk_last_at = t0
+
+            orig = bridge._send_talk_keepalive
+
+            def track_ka():
+                ok = orig()
+                if ok:
+                    sent_at.append(time.monotonic())
+                return ok
+
+            monkeypatch.setattr(bridge, "_send_talk_keepalive", track_ka)
+            task = asyncio.create_task(bridge._keep_talk_alive(proc))
+            # Simulate a voice packet arriving 0.02 s into the first sleep.
+            await asyncio.sleep(0.02)
+            last_voice = time.monotonic()
+            bridge._talk_last_at = last_voice
+            await asyncio.sleep(0.10)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            bridge._talk_proc = None
+            await bridge.stop()
+            assert sent_at, "keepalive must fire right after TALK_KEEPALIVE_S"
+            gap = sent_at[0] - last_voice
+            assert gap < audio.TALK_KEEPALIVE_S * 1.5, f"keepalive delayed too long: {gap:.3f}s"
+
+        asyncio.run(scenario())
+
+    def test_prepare_talk_packet_reanchors_forward_ssrc_timestamp_jump(self):
+        """A phone SSRC swap jumping +10 hours ahead must re-anchor smoothly to
+        wall-clock pace, just like a backward timestamp jump."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        try:
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 24000, lambda _p: None)
+            p1 = bridge._prepare_talk_packet(rtp(10, 10000, ssrc=0x1111))
+            ts1 = struct.unpack_from("!I", p1, 4)[0]
+            # New SSRC starts +500 million ticks (~5.8 hours at 24 kHz) ahead.
+            p2 = bridge._prepare_talk_packet(rtp(1, (10000 + 500_000_000) & 0xFFFFFFFF, ssrc=0x2222))
+            p3 = bridge._prepare_talk_packet(rtp(2, (10480 + 500_000_000) & 0xFFFFFFFF, ssrc=0x2222))
+            seq1, seq2, seq3 = (struct.unpack_from("!H", p, 2)[0] for p in (p1, p2, p3))
+            ts2 = struct.unpack_from("!I", p2, 4)[0]
+            ts3 = struct.unpack_from("!I", p3, 4)[0]
+            assert (seq2 - seq1) & 0xFFFF == 1
+            assert (seq3 - seq2) & 0xFFFF == 1
+            delta = audio._signed32(ts2 - ts1)
+            assert 960 <= delta < 48000, f"expected smooth re-anchor, got delta={delta}"
+            assert (ts3 - ts2) & 0xFFFFFFFF == 960
+        finally:
+            sock.close()
+
+    def test_launch_talk_decoder_stops_proc_when_port_never_binds(self, monkeypatch):
+        """If ffmpeg never binds the loopback port within the wait window, the
+        launch fails cleanly, kills the stuck process, and holds pending packets."""
+        stopped = []
+
+        class HungFfmpeg:
+            returncode = None
+            stdout = None
+            stderr = None
+
+            def terminate(self):
+                stopped.append("term")
+                self.returncode = -15
+
+            def kill(self):
+                stopped.append("kill")
+                self.returncode = -9
+
+            async def wait(self):
+                return self.returncode if self.returncode is not None else 0
+
+        async def spawn(*_a, **_kw):
+            return HungFfmpeg()
+
+        monkeypatch.setattr(audio.asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr(audio, "port_bound", lambda _port: False)
+        real_sleep = asyncio.sleep
+        monkeypatch.setattr(audio.asyncio, "sleep", lambda _s: real_sleep(0))
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            await bridge.start()
+            bridge._talk_pending.append(rtp(1, 960))
+            ok = await bridge._launch_talk_decoder()
+            assert ok is False
+            assert bridge._talk_ready is False
+            assert bridge._talk_proc is None
+            assert len(bridge._talk_pending) == 1
+            assert stopped, "stuck ffmpeg must be stopped on bind timeout"
+            await bridge.stop()
+
+        asyncio.run(scenario())
+
+    def test_udp_oserror_does_not_crash_bridge_sends(self, caplog):
+        """Transient OSError on UDP sendto must not kill _sr_loop, keepalive,
+        encoder forwarding, voice delivery, or BYE."""
+        class BrokenTransport:
+            def sendto(self, _data, _addr):
+                raise OSError("network unreachable")
+
+            def close(self):
+                pass
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            await bridge.start()
+            # Swap transports for broken ones to exercise every OSError guard.
+            real_phone, real_talk = bridge._phone_tr, bridge._talk_tr
+            bridge._phone_tr = BrokenTransport()
+            bridge._talk_tr = BrokenTransport()
+            bridge._talk_ready = True
+            bridge._talk_ssrc = 0x1111
+            bridge._talk_next_seq = 1
+            bridge._talk_last_ts = 960
+            bridge._talk_last_at = time.monotonic() - 1.0
+            bridge._from_encoder(rtp(1, 960, ssrc=0x2222), ("127.0.0.1", 55555))
+            bridge._last_rtp_ts = 960
+            bridge._last_rtp_wall = time.time()
+            bridge._send_sr()
+            assert bridge.stats["sr_sent"] == 0
+            assert bridge._send_talk_keepalive() is False
+            bridge._deliver_voice(rtp(2, 1920))
+            bridge.send_bye()
+
+            async def boom():
+                raise RuntimeError("background task boom")
+
+            task = bridge._track(boom())
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.sleep(0)
+            bridge._phone_tr, bridge._talk_tr = real_phone, real_talk
+            await bridge.stop()
+
+        asyncio.run(scenario())
+        assert "HomeKit audio background task failed" in caplog.text

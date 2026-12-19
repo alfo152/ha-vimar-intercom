@@ -660,4 +660,55 @@ def test_rtp_padding_is_stripped_in_audio_tap(monkeypatch):
     # Padding-only packet is ignored.
     pad_only = struct.pack("!BBHII", 0xA0, 0, 2, 320, 0x1234) + b"\x00\x02"
     tap._send(pad_only)
+    # Illegal zero-length padding (RFC 3550 §5.1) and truncated header extension (X=1) are ignored.
+    zero_pad = struct.pack("!BBHII", 0xA0, 0, 3, 480, 0x1234) + (b"\x10" * 160) + b"\x00"
+    trunc_ext = struct.pack("!BBHII", 0x90, 0, 4, 640, 0x1234) + b"\xbe\xde"
+    tap._send(zero_pad)
+    tap._send(trunc_ext)
     assert len(tap._sock.sent) == 1
+
+
+def test_stale_packet_behind_max_seq_jump_is_dropped_without_rewinding_ts(monkeypatch):
+    """A delayed UDP packet 6 s behind (>MAX_SEQ_JUMP, still inside RESYNC_BEHIND=10 s)
+    must be dropped instead of re-anchoring _seq_offset and feeding a backwards
+    timestamp into libopus."""
+    tap = _tap(monkeypatch)
+    tap._send(_voice(400, 400 * 160))
+    s0, t0 = struct.unpack_from("!HI", tap._sock.sent[-1][1], 2)
+    # 300 packets (6 s) behind in both seq and ts.
+    tap._send(_voice(100, 100 * 160))
+    assert tap.late_dropped == 1
+    assert len(tap._sock.sent) == 1
+    # Next live packet continues cleanly without a sequence discontinuity.
+    tap._send(_voice(401, 401 * 160))
+    s1, t1 = struct.unpack_from("!HI", tap._sock.sent[-1][1], 2)
+    assert (s1 - s0) & 0xFFFF == 1
+    assert (t1 - t0) & 0xFFFFFFFF == 160
+
+
+def test_forward_seq_jump_with_stale_timestamp_keeps_timestamps_monotonic(monkeypatch):
+    """A forward seq discontinuity whose timestamp is not ahead of _last_ts
+    must re-anchor timestamps forward too so libopus never receives backwards ts."""
+    tap = _tap(monkeypatch)
+    tap._send(_voice(10, 16000))
+    s0, t0 = struct.unpack_from("!HI", tap._sock.sent[-1][1], 2)
+    tap._send(_voice(10 + hkm.AudioTap.MAX_SEQ_JUMP + 50, 15840))  # ts behind previous
+    s1, t1 = struct.unpack_from("!HI", tap._sock.sent[-1][1], 2)
+    assert (s1 - s0) & 0xFFFF == 1
+    assert hkm._signed32(t1 - t0) > 0
+
+
+def test_ssrc_restart_fences_prior_sequence_space_against_reordering(monkeypatch):
+    """After packets have already gone out on SSRC A, SSRC B arriving reordered
+    (501 then 500) must drop 500 rather than colliding with SSRC A's seq."""
+    tap = _tap(monkeypatch)
+    tap._send(_voice(10, 1600, ssrc=0x1111))
+    tap._send(_voice(11, 1760, ssrc=0x1111))
+    s_old = struct.unpack_from("!H", tap._sock.sent[-1][1], 2)[0]
+    tap._send(_voice(501, 80160, ssrc=0x2222))
+    s_new = struct.unpack_from("!H", tap._sock.sent[-1][1], 2)[0]
+    assert (s_new - s_old) & 0xFFFF == 1
+    before = len(tap._sock.sent)
+    tap._send(_voice(500, 80000, ssrc=0x2222))
+    assert tap.late_dropped == 1
+    assert len(tap._sock.sent) == before

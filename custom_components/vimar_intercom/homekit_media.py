@@ -306,8 +306,9 @@ class AudioTap:
             self._next_seq = (seq + 1) & 0xFFFF
             if (self._fill_seq_end is not None
                     and _signed16(self._next_seq - self._fill_seq_end) > self.MAX_SEQ_JUMP):
-                # Well past the silence boundary: retire the 16-bit sequence
-                # fence before a 21.8-minute wraparound could trip it.
+                # Well past the fence boundary: retire the 16-bit sequence
+                # fence long before _signed16's 32768-packet (~10.9 min at
+                # 20 ms) half-range wrap could falsely trip it.
                 self._fill_seq_end = None
         if self._last_at is None or _signed32(ts - self._last_ts) > 0:
             self._last_ts, self._last_at = ts, now
@@ -320,14 +321,13 @@ class AudioTap:
         """A decrypted packet of the call's audio."""
         if len(rtp) < 12 or rtp[1] & 0x7F != 0:  # PCMU only (not DTMF, not PCMA)
             return
-        hlen = 12 + (rtp[0] & 0x0F) * 4
-        if rtp[0] & 0x10 and len(rtp) >= hlen + 4:  # header extension
-            hlen += 4 + int.from_bytes(rtp[hlen + 2:hlen + 4], "big") * 4
-        # Strip RTP padding before emitting our clean header (P=0), matching
-        # RTPAudioProtocol.datagram_received.
-        end = len(rtp) - (rtp[-1] if rtp[0] & 0x20 else 0)
-        if end <= hlen:
+        # Validate CSRC, header extension (X=1) and padding (P=1) before
+        # emitting our clean P=0/X=0 header, rejecting truncated extensions or
+        # illegal zero/oversized padding.
+        bounds = media.rtp_payload_bounds(rtp)
+        if bounds is None:
             return
+        hlen, end = bounds
         panel_seq, panel_ts, ssrc = struct.unpack_from("!HII", rtp, 2)
         now = time.monotonic()
         self._last_audio = now
@@ -342,13 +342,16 @@ class AudioTap:
                 self.late_dropped += 1
                 return
         if ts is None:
-            # First packet, or after a restart: tie both the panel's clock and
-            # its sequence space to ours at this moment.
+            # First packet, or after a restart / SSRC change: tie both the
+            # panel's clock and its sequence space to ours at this moment.
+            # If packets were already emitted earlier, fence _fill_seq_end at
+            # _next_seq so a reordered packet from the new leg (e.g. seq 500
+            # arriving right after 501) cannot overwrite previously sent seqs.
             ts = self._now_ts(now)
             self._offset = (ts - panel_ts) & _MASK32
             self._panel_ssrc = ssrc
             self._seq_offset = (self._next_seq - panel_seq) & 0xFFFF
-            self._fill_seq_end = None
+            self._fill_seq_end = self._next_seq if self._last_at is not None else None
             self._filled_since_audio = False
             seq = self._next_seq
         else:
@@ -364,13 +367,28 @@ class AudioTap:
                 self._seq_offset = (self._next_seq + slots_ahead - panel_seq) & 0xFFFF
                 self._filled_since_audio = False
             seq = (panel_seq + self._seq_offset) & 0xFFFF
-            if abs(_signed16(seq - self._next_seq)) > self.MAX_SEQ_JUMP:
-                # Sequence discontinuity on the same SSRC: re-anchor cleanly.
+            seq_delta = _signed16(seq - self._next_seq)
+            if abs(seq_delta) > self.MAX_SEQ_JUMP:
+                if (seq_delta < -self.MAX_SEQ_JUMP and self._last_at is not None
+                        and _signed32(ts - self._last_ts) <= 0):
+                    # Stale UDP packet far behind in both sequence (>5 s) and
+                    # timestamp (still inside RESYNC_BEHIND=10 s): drop it
+                    # instead of re-anchoring _seq_offset and feeding a
+                    # backwards timestamp into libopus.
+                    self.late_dropped += 1
+                    return
+                # Genuine sequence discontinuity on the same SSRC (e.g. B2BUA
+                # leg switch): re-anchor sequence, fence already-sent seqs, and
+                # ensure timestamps stay strictly forward into ffmpeg.
                 self._seq_offset = (self._next_seq - panel_seq) & 0xFFFF
-                self._fill_seq_end = None
+                if self._last_at is not None:
+                    self._fill_seq_end = self._next_seq
+                    if _signed32(ts - self._last_ts) <= 0:
+                        ts = self._now_ts(now)
+                        self._offset = (ts - panel_ts) & _MASK32
                 seq = self._next_seq
             elif self._fill_seq_end is not None and _signed16(seq - self._fill_seq_end) < 0:
-                # Sequence falls behind silence already sent to ffmpeg.
+                # Sequence falls behind silence or a prior leg already sent.
                 self.late_dropped += 1
                 return
         self._emit(rtp[hlen:end], ts, now, seq=seq)
