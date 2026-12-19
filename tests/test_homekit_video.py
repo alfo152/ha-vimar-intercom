@@ -232,6 +232,24 @@ class TestWhatThePhoneTellsUs:
         assert dv.stats["keyframe_requests"] == 1
         assert dv.stats["rtcp_in"] == {"PLI": 1}
 
+    def test_tmmbr_bitrate_is_parsed_and_reported(self, rig):
+        """RFC 5104 §4.2.1.1: TMMBR carries exp/mantissa bitrate requests;
+        DirectVideo parses the lowest ceiling for our SSRC and fires on_tmmbr."""
+        dv, _received, _run, phone, ours, loop = rig
+        seen = []
+        dv.on_tmmbr = seen.append
+        # Encode 128000 bps = 1000 << 7 (exp=7, mantissa=1000, overhead=20)
+        word = (7 << 26) | (1000 << 9) | 20
+        # Also include an entry for another SSRC (must be ignored)
+        fci = struct.pack("!IIII", 0x9999, (1 << 26) | (500 << 9), SSRC, word)
+        # RTCP RTPFB fmt=3 (TMMBR), length = (12 + 16)/4 - 1 = 6
+        tmmbr = struct.pack("!BBHII", 0x83, 205, 6, 0x5555, 0) + fci
+        phone.sendto(dv.phone_rtcp.protect(tmmbr), ours)
+        loop.run_until_complete(asyncio.sleep(0.05))
+        assert dv.stats["rtcp_in"] == {"TMMBR": 1}
+        assert dv.stats["tmmbr_last_kbps"] == 128
+        assert seen == [128]
+
 
 class TestWhereThePacketsGoMissing:
     """On 26 September: 13 PLIs in one view, the passing car moving in jerks.

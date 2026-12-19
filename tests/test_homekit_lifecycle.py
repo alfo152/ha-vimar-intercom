@@ -1748,6 +1748,92 @@ def test_no_early_re_encoder_for_a_call_that_already_failed(acc, monkeypatch):
     assert FakeTranscoder.instances == []
 
 
+def test_transcoder_honors_negotiated_stream_config_and_reuses_within_margin(transcoding, acc, caplog):
+    """LAN views (299k, 1280x720@30) reuse a 300k/640x480@15 prewarmed encoder
+    with zero restart delay; a tighter HomeHub/cellular view (132k, 480x360@15)
+    replaces it cleanly and migrates existing views without blackout."""
+    a, _procs, gate = acc
+    info1, info2 = session(), session()
+    info2["id"] = "s2"
+    a.sessions = {"s1": info1, "s2": info2}
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        prewarm = await a._ensure_transcoder()
+        with caplog.at_level("INFO", logger=hk.__name__):
+            assert await a.start_stream(info1, {
+                "width": 1280, "height": 720, "fps": 30, "v_max_bitrate": 299,
+                "a_sample_rate": 16, "a_max_bitrate": 24, "a_packet_time": 20,
+            })
+        assert a._transcoder is prewarm and not prewarm.stopped
+        assert FakeVideo.instances[0].on_live in prewarm.sinks
+
+        # Second view over cellular / HomeHub with tighter ceiling replaces prewarm
+        # and migrates the first view onto the replacement encoder.
+        assert await a.start_stream(info2, {
+            "width": 480, "height": 360, "fps": 15, "v_max_bitrate": 132,
+            "a_sample_rate": 16, "a_max_bitrate": 24, "a_packet_time": 60,
+        })
+        new_tc = a._transcoder
+        assert new_tc is not prewarm and prewarm.stopped
+        assert (new_tc.max_width, new_tc.max_height, new_tc.max_fps, new_tc.max_bitrate) == (
+            480, 360, 15, 132)
+        assert FakeVideo.instances[0].on_live in new_tc.sinks
+        assert FakeVideo.instances[1].on_live in new_tc.sinks
+        await a.stop_stream(info1)
+        await a.stop_stream(info2)
+
+    asyncio.run(scenario())
+    started = [r.getMessage() for r in caplog.records if "stream started" in r.getMessage()]
+    assert any("1280x720@30fps v=299k audio=16kHz/24k/20ms" in m for m in started)
+
+
+def test_reconfigure_stream_and_tmmbr_adapt_transcoder_with_rate_limit(transcoding, acc, monkeypatch):
+    """Mid-stream reconfigure_stream and RTCP TMMBR tighten (and ramp back up)
+    the transcoder cleanly while rate-limiting TMMBR bursts."""
+    a, _procs, gate = acc
+    info = session()
+    a.sessions = {"s1": info}
+    monkeypatch.setattr(hk, "RECONFIGURE_MIN_INTERVAL", 10.0)
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        assert await a.start_stream(info, {
+            "width": 640, "height": 480, "fps": 15, "v_max_bitrate": 299,
+        })
+        tc0 = a._transcoder
+        assert tc0.max_bitrate == 299
+
+        # Explicit HomeKit reconfigure_stream drops bitrate to 150k.
+        assert await a.reconfigure_stream(info, {"v_max_bitrate": 150, "width": 480, "height": 360, "fps": 15})
+        tc1 = a._transcoder
+        assert tc1 is not tc0 and tc0.stopped and tc1.max_bitrate == 150
+
+        # TMMBR drops further to 96k.
+        a._last_reconfigure_at = 0.0
+        FakeVideo.instances[0].on_tmmbr(96)
+        await asyncio.gather(*a._tasks)
+        tc2 = a._transcoder
+        assert tc2 is not tc1 and tc1.stopped and tc2.max_bitrate == 96
+
+        # Immediate follow-up TMMBR burst is rate-limited (no ffmpeg thrashing).
+        FakeVideo.instances[0].on_tmmbr(64)
+        await asyncio.gather(*a._tasks)
+        assert a._transcoder is tc2
+
+        # Once rate-limit expires, TMMBR recovery ramps back up (capped at negotiated 150k).
+        a._last_reconfigure_at = 0.0
+        FakeVideo.instances[0].on_tmmbr(500)
+        await asyncio.gather(*a._tasks)
+        tc3 = a._transcoder
+        assert tc3 is not tc2 and tc3.max_bitrate == 150
+        await a.stop_stream(info)
+
+    asyncio.run(scenario())
+
+
 def test_no_early_re_encoder_during_a_ring(acc, monkeypatch):
     """Review of #48: a ring from another panel also makes a view "in view". The
     early start would take R.INTERCOM's SPS/PPS, not the ringing panel's; the

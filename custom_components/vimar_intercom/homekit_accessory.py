@@ -82,7 +82,14 @@ from .const import (
 )
 from .homekit_audio import LOOPBACK_INPUT, AudioBridge, ffmpeg_binary, log_stderr, stop_ffmpeg
 from .homekit_files import homekit_files
-from .homekit_transcode import Transcoder
+from .homekit_transcode import (
+    DEFAULT_BITRATE,
+    DEFAULT_MAX_FPS,
+    DEFAULT_MAX_HEIGHT,
+    DEFAULT_MAX_WIDTH,
+    MIN_BITRATE,
+    Transcoder,
+)
 from .homekit_video import DirectVideo
 
 _LOGGER = logging.getLogger(__name__)
@@ -115,6 +122,9 @@ SNAPSHOT_WAIT = 3.0
 # How often the latest frame of a call or ring is copied for the Home tile:
 # the frame grabber drops its picture when the call ends.
 FRAME_KEEP_EVERY = 1.0
+# Minimum interval between TMMBR-triggered transcoder restarts so rapid RTCP
+# bursts from iOS / HomeHub do not thrash ffmpeg.
+RECONFIGURE_MIN_INTERVAL = 3.0
 
 # Resolutions offered to the phone. The panel sends 320x240 and direct video is
 # copied as is: the list only lets iOS pick something.
@@ -161,6 +171,7 @@ class VimarDoorbell(Camera):
     """HomeKit video doorbell: video, two-way audio, ring, gate."""
 
     category = CATEGORY_VIDEO_DOOR_BELL
+    _last_reconfigure_at = 0.0
 
     def __init__(self, driver, name: str, *, hass: HomeAssistant, hub,
                  stream_address: str, serial: str, smooth: bool = True,
@@ -205,6 +216,7 @@ class VimarDoorbell(Camera):
         self._tasks: set[asyncio.Task] = set()
         self._transcoder: Transcoder | None = None
         self._transcoder_lock = asyncio.Lock()
+        self._last_reconfigure_at = 0.0
         # Bumped when a call or ring ends (and at a new ring): media_handler's
         # video protocol is the same for every call, so this is what tells an
         # encoder of this call from one of the previous visitor.
@@ -335,9 +347,76 @@ class VimarDoorbell(Camera):
 
     # ── re-encoding ──
 
-    async def _ensure_transcoder(self, session_info=None, early: bool = False) -> Transcoder | None:
-        """The current call's encoder, started if needed; None when there is
-        no call video to encode (or the view asking is closing).
+    def _effective_video_target(self, extra: dict[str, int] | None = None) -> dict[str, int]:
+        """Tightest video constraints across all live views (one shared encoder).
+
+        Falls back to Transcoder's defaults for any parameter no view has
+        negotiated yet (e.g. during ring prewarm or early start)."""
+        targets = [
+            info["v_target"]
+            for info in self.sessions.values()
+            if info.get("v_target") and not info.get("stopping")
+        ]
+        if extra:
+            targets.append(extra)
+        defaults = {
+            "max_bitrate": DEFAULT_BITRATE,
+            "max_width": DEFAULT_MAX_WIDTH,
+            "max_height": DEFAULT_MAX_HEIGHT,
+            "max_fps": DEFAULT_MAX_FPS,
+        }
+        out = {}
+        for key, default in defaults.items():
+            vals = [t[key] for t in targets if key in t]
+            out[key] = min(vals) if vals else default
+        return out
+
+    @staticmethod
+    def _transcoder_fits(tc: Transcoder, target: dict[str, int], *, allow_upscale: bool = False) -> bool:
+        """Whether a running Transcoder already satisfies ``target``.
+
+        Allows a 15% bitrate margin so prewarmed 300k encoders are reused
+        instantly by 299k LAN views without an extra 0.5 s ffmpeg restart,
+        while tightening immediately for lower cellular/HomeHub targets (e.g.
+        132k, 480x360) or TMMBR requests."""
+        if tc.max_width > target["max_width"] or tc.max_height > target["max_height"]:
+            return False
+        if tc.max_fps > target["max_fps"]:
+            return False
+        if tc.max_bitrate > target["max_bitrate"] * 1.15:
+            return False
+        if allow_upscale and tc.max_bitrate < target["max_bitrate"] * 0.74:
+            return False
+        return True
+
+    def _migrate_transcoder_sinks(self, old_tc: Transcoder, new_tc: Transcoder) -> None:
+        """Move live sessions reading ``old_tc`` onto ``new_tc``.
+
+        Because ``new_tc`` starts with a new random SSRC and SPS+PPS+IDR,
+        ``DirectVideo.on_live`` follows it seamlessly without restarting the
+        phone's SRTP session."""
+        for info in list(self.sessions.values()):
+            if info.get("stopping") or info.get("video_tc") is not old_tc:
+                continue
+            video = info.get("video")
+            if video is None:
+                continue
+            old_tc.remove_sink(video.on_live)
+            new_tc.add_sink(video.on_live)
+            info["video_tc"] = new_tc
+            info["video_detach"] = lambda v=video, t=new_tc: t.remove_sink(v.on_live)
+
+    async def _ensure_transcoder(
+        self,
+        session_info=None,
+        early: bool = False,
+        *,
+        target: dict[str, int] | None = None,
+        allow_upscale: bool = False,
+    ) -> Transcoder | None:
+        """The current call's encoder, started (or restarted on tighter target)
+        if needed; None when there is no call video to encode (or the view
+        asking is closing).
 
         ``early``: a view is placing the call, and its video has not come yet.
         The encoder starts anyway and waits for the first packets on its port
@@ -351,13 +430,21 @@ class VimarDoorbell(Camera):
         async with self._transcoder_lock:
             gen = self._call_gen
             tc = self._transcoder
+            effective = self._effective_video_target(target)
+            old_same_call: Transcoder | None = None
             if tc and tc.running and tc.generation == gen:
-                if not early and not tc.begun:
-                    # Warmed up before the call's video (early): it starts from
-                    # the group in sequence order now, as any encoder does.
-                    tc.begin()
-                return tc
-            if tc:
+                if early or self._transcoder_fits(tc, effective, allow_upscale=allow_upscale):
+                    if not early and not tc.begun:
+                        # Warmed up before the call's video (early): it starts from
+                        # the group in sequence order now, as any encoder does.
+                        tc.begin()
+                    return tc
+                # Running for this call, but exceeds the newly negotiated /
+                # TMMBR target (e.g. a 132k cellular view opened after a 300k
+                # prewarm): keep it feeding live views until the replacement is
+                # up so views see no blackout (and survive if the restart fails).
+                old_same_call = tc
+            elif tc:
                 # Dead, or another call's: detach it and close its sockets first.
                 self._transcoder = None
                 hkm.remove_video_sink(tc.feed, tc.video_proto)
@@ -371,7 +458,7 @@ class VimarDoorbell(Camera):
                 # left to stop it (review of #48).
                 # The call is over, or the view is: an encoder started now
                 # would read the end of this call, or the next one's start.
-                return None
+                return old_same_call
             # Early, the call has not set its panel yet: the parameters of the
             # panel the view calls. Without them the encoder would miss the
             # first keyframe (seen right after a restart: picture at 3.6 s),
@@ -379,7 +466,13 @@ class VimarDoorbell(Camera):
             sps, pps = hkm.parameter_sets(R.INTERCOM) if early else hkm.parameter_sets()
             if early and not (sps and pps):
                 return None
-            tc = Transcoder(sps, pps)
+            tc = Transcoder(
+                sps, pps,
+                max_bitrate=effective["max_bitrate"],
+                max_width=effective["max_width"],
+                max_height=effective["max_height"],
+                max_fps=effective["max_fps"],
+            )
             tc.generation = gen
 
             def attach() -> None:
@@ -399,11 +492,44 @@ class VimarDoorbell(Camera):
             if not ok:
                 hkm.remove_video_sink(tc.feed, tc.video_proto)
                 await tc.stop()
+                if old_same_call is not None and old_same_call.running and gen == self._call_gen and not self._closed:
+                    _LOGGER.warning("HomeKit: transcoder reconfigure failed, keeping previous encoder")
+                    return old_same_call
                 if gen == self._call_gen and not self._closed:
                     _LOGGER.warning("HomeKit: re-encoding did not start, using direct video")
                 return None
             self._transcoder = tc
+            if old_same_call is not None:
+                self._migrate_transcoder_sinks(old_same_call, tc)
+                hkm.remove_video_sink(old_same_call.feed, old_same_call.video_proto)
+                await old_same_call.stop()
             return tc
+
+    async def _reconfigure_transcoder(self, *, reason: str) -> None:
+        if not self._smooth or self._closed or not hkm.video_ready(self._hub):
+            return
+        _LOGGER.debug("HomeKit: reconfiguring transcoder (%s)", reason)
+        await self._ensure_transcoder(allow_upscale=True)
+
+    def _on_tmmbr(self, session_info, kbps: int) -> None:
+        """React to RTCP TMMBR bandwidth requests from the phone or Home Hub."""
+        if not self._smooth or session_info.get("stopping"):
+            return
+        neg_max = session_info.get("v_max_bitrate")
+        capped = max(MIN_BITRATE, min(kbps, neg_max) if neg_max else kbps)
+        session_info.setdefault("v_target", {})["max_bitrate"] = capped
+        tc = self._transcoder
+        if not tc or not tc.running or tc.generation != self._call_gen:
+            return
+        if tc.max_bitrate * 0.85 <= capped <= tc.max_bitrate * 1.35:
+            return
+        now = time.monotonic()
+        if now - self._last_reconfigure_at < RECONFIGURE_MIN_INTERVAL:
+            return
+        self._last_reconfigure_at = now
+        _LOGGER.info("HomeKit: TMMBR %d kbit/s from %s (re-encoder was %d kbit/s)",
+                     capped, session_info.get("address"), tc.max_bitrate)
+        self._spawn(self._reconfigure_transcoder(reason=f"TMMBR {capped}k"))
 
     async def _stop_transcoder(self) -> None:
         async with self._transcoder_lock:
@@ -698,8 +824,9 @@ class VimarDoorbell(Camera):
                 raise result
         if video_mode is None or not audio_ok or session_info.get("stopping"):
             return False
-        _LOGGER.info("HomeKit: stream started to %s (PID %d, video %s) in %d ms (%s)",
+        _LOGGER.info("HomeKit: stream started to %s (PID %d, video %s, cfg %s) in %d ms (%s)",
                      session_info["address"], session_info["proc"].pid, video_mode,
+                     _format_stream_config(stream_config),
                      _elapsed_ms(session_info), _timeline_summary(session_info))
         return True
 
@@ -709,12 +836,18 @@ class VimarDoorbell(Camera):
         address = session_info["address"]
         v_port = session_info["v_port"]
         v_pt = _pt(stream_config.get("v_payload_type"), 99)
+        target = _video_target(stream_config)
+        if target:
+            session_info["v_target"] = target
+            if "max_bitrate" in target:
+                session_info["v_max_bitrate"] = target["max_bitrate"]
         video_mode = "black (audio-only call)"
         if direct:
             video = DirectVideo(session_info["v_sock"], (address, v_port),
                                 session_info["v_srtp_key"], session_info["v_ssrc"], v_pt)
             session_info["video"] = video
             video.on_first_packet = lambda: _mark(session_info, "first packet")
+            video.on_tmmbr = lambda kbps: self._on_tmmbr(session_info, kbps)
             if not hkm.gop_has_keyframe():
                 # No whole keyframe cached (e.g. just after a lost packet): ask
                 # for one now. A panel that honours it (the 40515: IDR in about
@@ -724,7 +857,8 @@ class VimarDoorbell(Camera):
                 # the re-encoder decodes from it too.
                 self._spawn(sip.send_keyframe_request())
             await video.open()
-            tc = await self._ensure_transcoder(session_info) if self._smooth else None
+            tc = (await self._ensure_transcoder(session_info, target=target)
+                  if self._smooth else None)
             if tc:
                 _mark(session_info, "transcoder")
             if session_info.get("stopping"):
@@ -743,6 +877,7 @@ class VimarDoorbell(Camera):
                 _mark(session_info, "video begin")
                 video.begin(gop, [])
                 tc.add_sink(video.on_live)
+                session_info["video_tc"] = tc
                 session_info["video_detach"] = lambda: tc.remove_sink(video.on_live)
                 video_mode = "re-encoded"
             else:
@@ -983,6 +1118,7 @@ class VimarDoorbell(Camera):
             _LOGGER.exception("HomeKit: hanging up failed")
 
     async def _stop_video(self, session_info) -> None:
+        session_info.pop("video_tc", None)
         video = session_info.pop("video", None)
         if video:
             detach = session_info.pop("video_detach", None)
@@ -992,8 +1128,50 @@ class VimarDoorbell(Camera):
         _close_quietly(session_info.pop("v_sock", None))
 
     async def reconfigure_stream(self, session_info, stream_config) -> bool:
-        # Bitrate and resolution are the panel's, not ours to change.
+        """Honor iOS / HomeHub mid-stream bitrate, resolution, or fps changes."""
+        target = _video_target(stream_config)
+        if target:
+            session_info["v_target"] = {**session_info.get("v_target", {}), **target}
+            if "max_bitrate" in target:
+                session_info["v_max_bitrate"] = target["max_bitrate"]
+            _LOGGER.info("HomeKit: stream reconfigure for %s (%s)",
+                         session_info.get("address"), _format_stream_config(stream_config))
+            if self._smooth and not session_info.get("stopping"):
+                await self._reconfigure_transcoder(reason="reconfigure")
         return True
+
+
+def _video_target(stream_config: dict) -> dict[str, int]:
+    """Extract HomeKit's negotiated video limits from pyhap's stream_config."""
+    target: dict[str, int] = {}
+    for src, dst in (("v_max_bitrate", "max_bitrate"),
+                     ("width", "max_width"),
+                     ("height", "max_height"),
+                     ("fps", "max_fps")):
+        val = stream_config.get(src)
+        if isinstance(val, int) and val > 0:
+            target[dst] = val
+    return target
+
+
+def _format_stream_config(stream_config: dict) -> str:
+    """Compact summary of negotiated HomeKit video/audio parameters for INFO logs."""
+    parts = []
+    w, h, fps = stream_config.get("width"), stream_config.get("height"), stream_config.get("fps")
+    if w and h:
+        parts.append(f"{w}x{h}@{fps or '?'}fps")
+    if vbr := stream_config.get("v_max_bitrate"):
+        parts.append(f"v={vbr}k")
+    a_parts = []
+    if sr := stream_config.get("a_sample_rate"):
+        a_parts.append(f"{sr}kHz")
+    if abr := stream_config.get("a_max_bitrate"):
+        a_parts.append(f"{abr}k")
+    if pt := stream_config.get("a_packet_time"):
+        a_parts.append(f"{pt}ms")
+    if a_parts:
+        parts.append("audio=" + "/".join(a_parts))
+    return " ".join(parts) or "default"
 
 
 # ─── the view's timeline ─────────────────────────────────────────────────────

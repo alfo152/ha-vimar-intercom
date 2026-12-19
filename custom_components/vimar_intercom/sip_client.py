@@ -99,6 +99,7 @@ call_state = {
     "route_set": None,   # Record-Route del dialogo, già nell'ordine per il nostro Route
     "local_sdp": None,   # il nostro SDP: riusato nel 200 a un re-INVITE
     "silence_limit": None,  # s di silenzio verso la targa (solo "Vedi esterno"); None = senza limite
+    "incoming": None,    # True = incoming ring answered, False = outgoing call (SPS/PPS key)
 }
 
 pending_responses: dict[str, asyncio.Queue] = {}
@@ -1243,6 +1244,7 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
     call_state["original_target"] = target_uri
     call_state["local_sdp"] = sdp
     call_state["silence_limit"] = silence_limit
+    call_state["incoming"] = False
 
     vimar_callid = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
     inv_branch = ""
@@ -1703,7 +1705,7 @@ async def do_hangup(on_local_end=None):
 def _clear_call_state() -> None:
     call_state.update(call_id=None, from_tag=None, to_tag=None, remote_contact=None,
                       remote_sdp=None, original_target=None, route_set=None, local_sdp=None,
-                      silence_limit=None)
+                      silence_limit=None, incoming=None)
 
 
 async def do_options(target=None):
@@ -2017,6 +2019,7 @@ async def do_answer_incoming():
     call_state["original_target"] = p["caller_uri"]
     call_state["local_sdp"] = sdp
     call_state["remote_sdp"] = None  # senza offerta nell'INVITE arriva con l'ACK
+    call_state["incoming"] = True
 
     if remote:
         call_state["remote_sdp"] = remote

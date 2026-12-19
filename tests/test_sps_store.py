@@ -224,3 +224,45 @@ def test_the_panel_id_is_the_user_of_the_uri_not_its_port():
     assert media.panel_id("sips:55001@[fe80::1]:5061") == "55001"
     assert media.panel_id("sip:55001;user=phone@example.invalid") == "55001"
     assert media.panel_id("") is None and media.panel_id(None) is None
+
+
+def test_ring_and_outgoing_view_sps_are_isolated_per_panel(monkeypatch):
+    """On a 40517, outgoing views obey b=AS:256 (320x240) while incoming rings
+    ignore it (720x576). Keeping separate keys ('55001' vs '55001:ring') stops
+    the two resolutions from poisoning each other's sprop-parameter-sets."""
+    sps_view, pps_view = SPS, PPS
+    sps_ring, pps_ring = SPS + b"\x77", PPS + b"\x88"
+
+    async def s():
+        store = FakeStore()
+        vp = media.RTPVideoProtocol()
+        monkeypatch.setattr(media, "video_proto", vp)
+        await media.restore_sps_pps(store)
+
+        # Outgoing view learns 320x240 under "55001".
+        vp.set_panel("55001", incoming=False)
+        vp._emit_nal(sps_view)
+        vp._emit_nal(pps_view)
+        assert vp.sps_pps(own_only=True) == (sps_view, pps_view)
+
+        # First incoming ring on the same panel: own_only=True must NOT borrow
+        # the outgoing 320x240 SPS; own_only=False (snapshot fallback) may.
+        vp.set_panel("55001", incoming=True)
+        assert vp.sps_pps(own_only=True) is None
+        assert vp.sps_pps(own_only=False) == (sps_view, pps_view)
+
+        # Ring learns its own 720x576 SPS/PPS under "55001:ring".
+        vp._emit_nal(sps_ring)
+        vp._emit_nal(pps_ring)
+        assert vp.sps_pps(own_only=True) == (sps_ring, pps_ring)
+        assert vp.sps_pps_of("55001", incoming=False) == (sps_view, pps_view)
+        assert vp.sps_pps_of("55001", incoming=True) == (sps_ring, pps_ring)
+
+        # Reload from storage: both directions survive independently.
+        vp2 = media.RTPVideoProtocol()
+        monkeypatch.setattr(media, "video_proto", vp2)
+        await media.restore_sps_pps(FakeStore(store.data))
+        assert vp2.sps_pps_of("55001", incoming=False) == (sps_view, pps_view)
+        assert vp2.sps_pps_of("55001", incoming=True) == (sps_ring, pps_ring)
+
+    asyncio.run(s())

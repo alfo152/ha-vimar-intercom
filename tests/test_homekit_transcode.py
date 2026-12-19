@@ -385,3 +385,65 @@ def test_a_packet_the_socket_refuses_is_not_counted_and_the_frame_memory_is_capp
 
 def test_nal_types_of_a_packet_with_no_payload():
     assert tc._nal_types(rtp(b"")) == []
+
+
+def test_transcoder_honors_negotiated_bitrate_scale_fps_and_40ms_max_delay(monkeypatch):
+    """Verify Transcoder passes negotiated scale, -fpsmax, VBV bitrate, 40 ms
+    -max_delay, and omits hard-coded :fps=15 from -x264-params (which caused
+    1.67x bitrate overrun on 25 fps 720x576 rings)."""
+    import asyncio
+
+    seen = {}
+
+    async def spawn(*args, **_kw):
+        seen["args"] = args
+        return FakeSdpFfmpeg()
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _port: True)
+
+    async def scenario():
+        t = tc.Transcoder(None, None, max_bitrate=132, max_width=481, max_height=361, max_fps=20)
+        assert (t.max_bitrate, t.max_width, t.max_height, t.max_fps) == (132, 480, 360, 20)
+        assert await t.start(lambda: ([], []))
+        await t.stop()
+
+    asyncio.run(scenario())
+    args = seen["args"]
+    assert args[args.index("-max_delay") + 1] == "40000"
+    assert args[args.index("-fpsmax") + 1] == "20"
+    assert "-fps_mode" not in args
+    assert args[args.index("-b:v") + 1] == "132k"
+    assert args[args.index("-maxrate") + 1] == "132k"
+    assert args[args.index("-bufsize") + 1] == "132k"
+    assert args[args.index("-g") + 1] == "40"
+    x264 = args[args.index("-x264-params") + 1]
+    assert x264 == "repeat-headers=1:slices=1" and "fps=" not in x264
+    vf = args[args.index("-vf") + 1]
+    assert "min(iw,480)" in vf and "min(ih,360)" in vf and "force_divisible_by=2" in vf
+
+
+def test_frame_delay_adapts_to_25fps_ring_timestamps(monkeypatch):
+    """On 25 fps rings (3600 ticks/frame), tolerance shrinks to ~1800 ticks
+    instead of 3000 ticks (which nearly spanned an adjacent frame)."""
+    import struct as st
+
+    def pkt(ts, marker=False):
+        return st.pack("!BBHII", 0x80, (0x80 if marker else 0) | 96, 1, ts, 0x1234) + b"\x41\x00"
+
+    clock = {"t": 0.0}
+    monkeypatch.setattr(tc.time, "monotonic", lambda: clock["t"])
+    t = tc.Transcoder(None, None)
+    t._feed.close()
+    t._feed = type("F", (), {"sendto": lambda *_a: None})()
+    for i in range(4):
+        clock["t"] = i * 0.04
+        t._send(pkt(10000 + i * 3600))
+    clock["t"] = 0.04 + 0.08
+    # Output frame at rel=3600 matches frame 1 (80 ms delay); rel=13100 is 2300
+    # ticks past the last input frame (10800) — outside the 1800-tick 25 fps
+    # half-frame window (would have falsely matched under the old 3000-tick cap).
+    t._from_encoder(pkt(100, marker=True), ("127.0.0.1", 1))
+    t._from_encoder(pkt(100 + 3600, marker=True), ("127.0.0.1", 1))
+    assert t._fed_at(10800 + 2300) is None
+    assert round(t.frame_delays[-1] * 1000) == 80

@@ -114,8 +114,12 @@ class DirectVideo:
         # Called once, as the first packet leaves for the phone (the view's
         # timeline).
         self.on_first_packet = None
+        # Called with the requested bitrate in kbit/s when the phone or Home Hub
+        # sends an RTCP TMMBR (RFC 5104 §4.2.1.1).
+        self.on_tmmbr = None
         self.stats = {"packets": 0, "octets": 0, "backlog": 0, "late_dropped": 0,
                       "rtcp_in": {}, "keyframe_requests": 0,
+                      "tmmbr_last_kbps": None,
                       # Where packets get lost: before us (the panel, the
                       # relay) or after us (the Wi-Fi to the phone).
                       "upstream_missing": 0, "upstream_late": 0,
@@ -295,6 +299,8 @@ class DirectVideo:
                 name = _RTPFB_NAMES.get(fmt, f"RTPFB{fmt}")
                 if fmt == 1:
                     self._on_nack(plain[off + 12:off + length])
+                elif fmt == 3:
+                    self._on_tmmbr(plain[off + 12:off + length])
             elif pt in (200, 201):
                 self._on_report(plain[off:off + length], rc=fmt)
             counts = self.stats["rtcp_in"]
@@ -318,6 +324,35 @@ class DirectVideo:
                     self.stats["retransmitted"] += 1
             if self.stats["nack_lost"] <= len(lost):
                 _LOGGER.info("HomeKit: the phone lost %s", lost)
+
+    def _on_tmmbr(self, fci: bytes) -> None:
+        """RFC 5104 §4.2.1.1: temporary maximum media stream bit rate request.
+
+        Each 8-byte FCI entry carries target SSRC (4 B), 6-bit exponent, 17-bit
+        mantissa and 9-bit measured overhead. Take the tightest ceiling targeted
+        at our SSRC (or 0) and report it in kbit/s so the transcoder can adapt
+        instead of flooding cellular / HomeHub links."""
+        lowest_bps: int | None = None
+        for i in range(0, len(fci) - 7, 8):
+            target_ssrc, word = struct.unpack_from("!II", fci, i)
+            if target_ssrc not in (0, self._ssrc):
+                continue
+            exp = (word >> 26) & 0x3F
+            mantissa = (word >> 9) & 0x1FFFF
+            if mantissa == 0:
+                continue
+            bps = mantissa << exp
+            if lowest_bps is None or bps < lowest_bps:
+                lowest_bps = bps
+        if lowest_bps is None:
+            return
+        kbps = max(1, lowest_bps // 1000)
+        self.stats["tmmbr_last_kbps"] = kbps
+        if self.on_tmmbr:
+            try:
+                self.on_tmmbr(kbps)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("HomeKit: TMMBR callback failed")
 
     def _on_report(self, packet: bytes, rc: int) -> None:
         """The reception block for our stream (RFC 3550 §6.4)."""

@@ -447,25 +447,39 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         self._nal_types = {}  # type -> count
 
     def sps_pps(self, own_only: bool = False) -> tuple[bytes, bytes] | None:
-        """Gli ultimi SPS e PPS di questa targa (anche dalla chiamata prima), se ci sono
-        entrambi: con quelli ffmpeg (/av, foto) decodifica dal primo IDR. Se questa targa
-        non ne ha ancora mai mandati (mai chiamata prima, o cache persa a un aggiornamento),
-        quelli di un'altra: la risoluzione cambia raramente, meglio una foto con quelli
-        che nessuna foto ad aspettare l'SPS in banda (fino a 6 s sulla 40515).
-        own_only: mai quelli di un'altra targa (il clip li userebbe per tutta la durata)."""
+        """Gli ultimi SPS e PPS di questa targa e direzione (anche dalla chiamata prima),
+        se ci sono entrambi: con quelli ffmpeg (/av, foto) decodifica dal primo IDR.
+
+        Incoming rings and outgoing views are stored under distinct keys
+        (``<panel>:ring`` vs ``<panel>``) because panels like the 40517 honour
+        ``b=AS:256`` on outgoing views (320x240 @ 15 fps) yet ignore it on
+        incoming rings (720x576 @ 25 fps). With ``own_only=True`` (HomeKit
+        transcoder, ring clip) we never borrow another panel's or the opposite
+        direction's SPS/PPS, avoiding a resolution-mismatched decoder init.
+        With ``own_only=False`` (snapshot fallback), we prefer the same panel's
+        other direction before falling back to any other panel."""
         if self._last_sps and self._last_pps:
             return self._last_sps, self._last_pps
-        return None if own_only else next((ps for ps in self._ps_by_panel.values() if all(ps)), None)
+        if own_only:
+            return None
+        base = (self.panel or "").split(":", 1)[0]
+        if base and base != self.panel:
+            same_panel = self._ps_by_panel.get(base)
+            if same_panel and all(same_panel):
+                return same_panel
+        return next((ps for ps in self._ps_by_panel.values() if all(ps)), None)
 
-    def sps_pps_of(self, panel: str | None) -> tuple[bytes, bytes] | None:
-        """The stored SPS and PPS of this panel, when both are known."""
-        ps = self._ps_by_panel.get(panel or "")
+    def sps_pps_of(self, panel: str | None, *, incoming: bool = False) -> tuple[bytes, bytes] | None:
+        """The stored SPS and PPS of this panel (and call direction), when both are known."""
+        ps = self._ps_by_panel.get(panel_key(panel, incoming=incoming))
         return ps if ps and all(ps) else None
 
-    def set_panel(self, panel: str | None) -> None:
-        """Chiamata (o anteprima) con questa targa: si riparte dai suoi SPS/PPS."""
-        self.panel = panel
-        self._last_sps, self._last_pps = self._ps_by_panel.get(panel or "", (None, None))
+    def set_panel(self, panel: str | None, *, incoming: bool = False) -> None:
+        """Chiamata (o anteprima) con questa targa: si riparte dai suoi SPS/PPS
+        (separando squilli in ingresso e viste in uscita, vedi sps_pps)."""
+        key = panel_key(panel, incoming=incoming)
+        self.panel = key or None
+        self._last_sps, self._last_pps = self._ps_by_panel.get(key, (None, None))
 
     def connection_made(self, transport):
         self.transport = transport
@@ -1016,6 +1030,18 @@ def panel_id(uri: str | None) -> str | None:
     return uri.split("@")[0].split(":")[-1].split(";")[0] if uri else None
 
 
+def panel_key(panel: str | None, *, incoming: bool = False) -> str:
+    """Storage key for a panel's cached SPS/PPS.
+
+    Outgoing views use the bare panel id (backward-compatible with existing HA
+    storage); incoming rings use ``<panel>:ring`` so 720x576 rings and 320x240
+    outgoing views from the same 40517 panel never poison each other's sprop.
+    """
+    if not panel:
+        return ""
+    return f"{panel}:ring" if incoming else panel
+
+
 def _current_panel() -> str | None:
     """Id SIP della targa di questa chiamata: chi suona (anche in anteprima), o chi
     abbiamo chiamato. Import in ritardo: sip_client importa questo modulo."""
@@ -1023,6 +1049,14 @@ def _current_panel() -> str | None:
     pi = sip.pending_incoming
     uri = (pi.get("caller_uri") if pi.get("active") else None) or sip.call_state.get("original_target")
     return panel_id(uri)
+
+
+def _is_incoming_call(early: bool = False) -> bool:
+    """True when the current media session belongs to an incoming ring."""
+    if early:
+        return True
+    from . import sip_client as sip
+    return bool(sip.pending_incoming.get("active") or sip.call_state.get("incoming"))
 
 
 async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=None,
@@ -1088,8 +1122,8 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
     if video.get("port") and not video.get("refused") and video_proto:
         vip = video.get("ip", remote_ip)
         video_proto.remote_addr = (vip, video["port"])
-        # Reset ALL state for new call (tranne SPS/PPS: vedi __init__, per targa)
-        video_proto.set_panel(_current_panel())
+        # Reset ALL state for new call (tranne SPS/PPS: vedi __init__, per targa e direzione)
+        video_proto.set_panel(_current_panel(), incoming=_is_incoming_call(early))
         video_proto.pkt_count = 0
         video_proto._fua_buf = bytearray()
         video_proto._fua_started = False

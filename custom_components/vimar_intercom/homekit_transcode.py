@@ -47,9 +47,24 @@ _LOGGER = logging.getLogger(__name__)
 
 # One keyframe per second: the worst case after a loss is one second, not three.
 KEYFRAME_SECONDS = 1.0
-KEYFRAME_INTERVAL = 15            # 1 s at 15 frames per second
-# The panel frame rate (320x240 at 15 frames per second, measured).
+# Default panel frame rate hint for the input SDP (the panel SPS carries no VUI
+# timing info; without a=framerate ffmpeg assumes 90000 fps). Output rate
+# control uses -fpsmax and real RTP timestamps (no hard-coded :fps=15 in
+# x264-params), so both 15 fps outgoing views and 25 fps 720x576 incoming rings
+# stay strictly within the negotiated bitrate ceiling.
 PANEL_FPS = 15
+KEYFRAME_INTERVAL = 15            # 1 s at 15 frames per second
+DEFAULT_BITRATE = 300             # kbit/s (matches HomeKit LAN ~299 kbit/s)
+MIN_BITRATE = 64                  # kbit/s floor
+DEFAULT_MAX_WIDTH = 640           # caps 720x576 rings without upscaling 320x240 views
+DEFAULT_MAX_HEIGHT = 480
+DEFAULT_MAX_FPS = 15
+MIN_FPS = 5
+MAX_FPS = 30
+# 40 ms reorder window (down from 100 ms): rescues cloud relay reordering
+# (up to ~34 ms measured) without adding 100-220 ms stalls on every lost
+# packet of a 165 pkt/s 720x576 ring stream.
+TRANSCODER_MAX_DELAY_US = 40000
 # How long to wait for ffmpeg to open its input port.
 BIND_TIMEOUT = 3.0
 # A group longer than this (about 30 s of video) never saw its next SPS: the
@@ -137,8 +152,21 @@ class EncodedGop:
 class Transcoder:
     """ffmpeg that decodes the panel stream and re-encodes it for the phones."""
 
-    def __init__(self, sps: bytes | None, pps: bytes | None) -> None:
+    def __init__(
+        self,
+        sps: bytes | None,
+        pps: bytes | None,
+        *,
+        max_bitrate: int = DEFAULT_BITRATE,
+        max_width: int = DEFAULT_MAX_WIDTH,
+        max_height: int = DEFAULT_MAX_HEIGHT,
+        max_fps: int = DEFAULT_MAX_FPS,
+    ) -> None:
         self._sps, self._pps = sps, pps
+        self.max_bitrate = max(MIN_BITRATE, int(max_bitrate))
+        self.max_width = max(160, int(max_width) & ~1)
+        self.max_height = max(120, int(max_height) & ~1)
+        self.max_fps = max(MIN_FPS, min(MAX_FPS, int(max_fps)))
         self._in_port = 0
         self._sdp = ""
         self._feed = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -219,38 +247,45 @@ class Transcoder:
                f"a=fmtp:96 packetization-mode=1{sprop}\r\n")
         self._sdp = await loop.run_in_executor(
             None, write_sdp, "vimar_intercom_transcode_", sdp)
+        scale_vf = (
+            f"scale='min(iw,{self.max_width})':'min(ih,{self.max_height})'"
+            ":force_original_aspect_ratio=decrease:force_divisible_by=2"
+        )
         self._proc = await asyncio.create_subprocess_exec(
             ffmpeg_binary(), "-hide_banner", "-nostats", "-loglevel", "warning",
             "-protocol_whitelist", "file,udp,rtp",
             "-analyzeduration", "0", "-probesize", "32",
-            # A tenth of a second to reorder the packets the relay delivers out
-            # of order, then move on. More would only add delay.
-            "-max_delay", "100000",
+            # 40 ms to reorder packets delivered out of order by the cloud relay
+            # (~34 ms measured), then move on instead of stalling 100-220 ms per
+            # lost packet on high-rate 720x576@25 rings.
+            "-max_delay", str(TRANSCODER_MAX_DELAY_US),
             # One decoding thread. ffmpeg's default frame threading (4 threads
             # on a Pi 5) keeps 4 frames in the decoder: measured on a 40517,
             # every re-encoded frame reached the phone 335-345 ms after it was
             # fed (p90 up to 538 ms); 69 ms with one thread on the synthetic
-            # stream. 320x240 is nothing for one core. The photo and passive
-            # stream decoders already run this way.
+            # stream. The photo and passive stream decoders already run this way.
             "-threads", "1",
             *LOOPBACK_INPUT, "-i", self._sdp,
-            "-an", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-an", "-vf", scale_vf,
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
             "-profile:v", "baseline", "-pix_fmt", "yuv420p",
-            # One output frame per input frame. Without this, ffmpeg does not
-            # know the panel frame rate, assumes a higher one and duplicates
-            # frames to fill it: twice the bits for nothing.
-            "-fps_mode", "passthrough",
+            # Cap output frame rate to the negotiated max_fps without ever
+            # duplicating frames from a slower source (e.g. 15 fps panel when
+            # iOS negotiates 30 fps). Leaving :fps= out of -x264-params keeps
+            # x264 in VFR timestamp-aware VBV mode: previously hard-coding
+            # :fps=15 with -fps_mode passthrough against a 25 fps 720x576 ring
+            # made x264 overrun by 25/15 (520-750 kbit/s, 10-14 KB IDR bursts).
+            "-fpsmax", str(self.max_fps),
             # Keyframes by time, not by count: the panel frame rate fluctuates.
             "-force_key_frames", f"expr:gte(t,n_forced*{KEYFRAME_SECONDS})",
-            "-g", str(KEYFRAME_INTERVAL * 2), "-sc_threshold", "0", "-bf", "0",
-            "-b:v", "300k", "-maxrate", "450k", "-bufsize", "300k",
+            "-g", str(self.max_fps * 2), "-sc_threshold", "0", "-bf", "0",
+            "-b:v", f"{self.max_bitrate}k",
+            "-maxrate", f"{self.max_bitrate}k",
+            "-bufsize", f"{self.max_bitrate}k",
             # One slice per frame, one thread: the usual shape for HomeKit
-            # (otherwise zerolatency cuts every frame in three), and at 320x240
-            # one core is more than enough.
-            # The frame rate is repeated to the encoder, which uses it to set
-            # the bits per frame.
+            # (otherwise zerolatency cuts every frame in three).
             "-threads", "1",
-            "-x264-params", f"repeat-headers=1:slices=1:fps={PANEL_FPS}",
+            "-x264-params", "repeat-headers=1:slices=1",
             "-payload_type", "96", "-f", "rtp",
             f"rtp://127.0.0.1:{out_port}?pkt_size=1200",
             # Second output: pictures for the Home app, from the same decoder.
@@ -299,8 +334,10 @@ class Transcoder:
         self._ready = True
         if self._on_ready:
             self._on_ready()    # anchor to the live stream, at the same instant
-        _LOGGER.info("Transcoding started (%d panel packets to start from)",
-                     len(prefix) + len(gop))
+        _LOGGER.info(
+            "Transcoding started (%d panel packets, max %dx%d@%dfps %dk)",
+            len(prefix) + len(gop), self.max_width, self.max_height,
+            self.max_fps, self.max_bitrate)
 
     async def _read_pictures(self, stdout) -> None:
         """Keep the latest JPEG. Read to the end whatever happens: a full
@@ -398,10 +435,22 @@ class Transcoder:
                      self.stats["in"], self.stats["out"], self.delay_summary())
 
     def _fed_at(self, rel: int) -> float | None:
-        """When the input frame nearest to `rel` was fed, within half a frame."""
+        """When the input frame nearest to `rel` was fed, within half a frame.
+
+        Derives the frame tick spacing from observed input timestamps instead of
+        assuming 15 fps (6000 ticks), so 25 fps rings (3600 ticks) do not match
+        adjacent frames."""
         rels = sorted(self._in_at)
+        if not rels:
+            return None
+        if len(rels) >= 2:
+            steps = sorted(b - a for a, b in zip(rels, rels[1:], strict=False) if b > a)
+            step = max(1500, min(9000, steps[len(steps) // 2])) if steps else FRAME_TICKS
+        else:
+            step = FRAME_TICKS
+        tol = step // 2
         i = bisect.bisect_left(rels, rel)
-        near = [r for r in rels[max(0, i - 1):i + 1] if abs(r - rel) <= FRAME_TICKS // 2]
+        near = [r for r in rels[max(0, i - 1):i + 1] if abs(r - rel) <= tol]
         if not near:
             return None
         return self._in_at[min(near, key=lambda r: abs(r - rel))]
