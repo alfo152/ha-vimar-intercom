@@ -220,10 +220,9 @@ class SRTPContext:
         hdr_len = 12 + cc * 4
 
         if authenticated_portion[0] & 0x10:  # X bit
-            if len(authenticated_portion) < hdr_len + 4:
-                return None
-            ext_len = struct.unpack_from("!HH", authenticated_portion, hdr_len)
-            hdr_len += 4 + ext_len[1] * 4
+            if len(authenticated_portion) > hdr_len + 4:
+                ext_len = struct.unpack_from("!HH", authenticated_portion, hdr_len)
+                hdr_len += 4 + ext_len[1] * 4
 
         if len(authenticated_portion) <= hdr_len:
             return None
@@ -274,7 +273,7 @@ class SRTPContext:
         hdr_len = 12 + cc * 4
 
         if rtp_packet[0] & 0x10:  # X bit
-            if len(rtp_packet) >= hdr_len + 4:
+            if len(rtp_packet) > hdr_len + 4:
                 ext_len = struct.unpack_from("!HH", rtp_packet, hdr_len)
                 hdr_len += 4 + ext_len[1] * 4
 

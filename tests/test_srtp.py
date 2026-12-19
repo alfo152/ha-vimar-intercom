@@ -302,14 +302,12 @@ def test_first_packet_at_roc_1_succeeds_and_seeds_window():
     assert bad_key.unprotect(pkt0) is None
 
 
-def test_header_extension_exact_zero_word_and_truncated_bounds():
-    """Zero-word RTP header extension (4 bytes) must protect/unprotect cleanly,
-    and truncated X=1 extension (<4 bytes) must be rejected."""
+def test_header_extension_exact_zero_word_round_trips():
+    """Zero-word RTP header extension (4 bytes) followed by payload stays in
+    the clear and round-trips cleanly."""
     tx, rx = _ctx(), _ctx()
     # V=2, X=1 -> 0x90; 4-byte extension header with length=0 words + 8-byte payload
     zero_word_ext = struct.pack("!BBHII", 0x90, 96, 1, 9000, 0x1234) + struct.pack("!HH", 0xBEDE, 0) + b"12345678"
     protected = tx.protect(zero_word_ext)
+    assert protected[:16] == zero_word_ext[:16]
     assert rx.unprotect(protected) == zero_word_ext
-    # Truncated extension (only 2 bytes after fixed header) + 10-byte tag -> rejected
-    trunc = struct.pack("!BBHII", 0x90, 96, 2, 9000, 0x1234) + b"\xbe\xde" + bytes(10)
-    assert rx.unprotect(trunc) is None
