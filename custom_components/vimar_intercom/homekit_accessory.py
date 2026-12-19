@@ -1186,7 +1186,8 @@ class VimarDoorbell(Camera):
         so is a call someone else (a camera card, /av) is still watching.
 
         The hang-up is its own task: it runs inside the session's close, under
-        its lock, and a BYE the cloud never answers held that close for ~5 s.
+        its lock, so waiting for the cloud BYE round-trip (up to 5 s, including
+        any 407 auth retry) never stalls closing the view.
         """
         if self._live_sessions():
             return

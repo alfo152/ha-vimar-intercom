@@ -343,8 +343,11 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
 
     def _emit(self, pcm: bytes) -> None:
         self._a_last = pcm
-        for tap in pcm_taps:
-            tap(pcm)
+        for tap in tuple(pcm_taps):
+            try:
+                tap(pcm)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Audio PCM tap failed")
         try:
             self.audio_buffer.put_nowait(pcm)
         except asyncio.QueueFull:
@@ -366,7 +369,11 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
         rtp = header + ulaw_payload
         if self.srtp_tx:
             rtp = self.srtp_tx.protect(rtp)
-        self.transport.sendto(rtp, self.remote_addr)
+        try:
+            self.transport.sendto(rtp, self.remote_addr)
+        except OSError as err:
+            _LOGGER.debug("Audio RTP TX send failed: %s", err)
+            return
         self.tx_count += 1
         if self.tx_count == 1:
             _LOGGER.info("First %s audio TX → %s (PT 0, %dB)",
@@ -1437,7 +1444,11 @@ def _send_stun(proto, label: str) -> None:
     """A STUN binding request to the remote media address: it keeps the relay's path open."""
     if not proto.transport or not proto.remote_addr:
         return
-    proto.transport.sendto(rtcp.stun_binding_request(), proto.remote_addr)
+    try:
+        proto.transport.sendto(rtcp.stun_binding_request(), proto.remote_addr)
+    except OSError as err:
+        _LOGGER.debug("STUN %s send failed: %s", label, err)
+        return
     _LOGGER.debug("STUN %s → %s", label, proto.remote_addr)
 
 
@@ -1482,17 +1493,21 @@ async def _audio_broadcast():
     """Forward decoded PCM to browser via WebSocket."""
     try:
         while True:
-            if not audio_proto:
-                await asyncio.sleep(0.5)
-                continue
             try:
-                pcm = await asyncio.wait_for(
-                    audio_proto.audio_buffer.get(), timeout=0.5)
-            except TimeoutError:
-                continue
-            if ws_send_bytes:
-                await ws_send_bytes(b'\x01' + pcm)
+                if not audio_proto:
+                    await asyncio.sleep(0.5)
+                    continue
+                try:
+                    pcm = await asyncio.wait_for(
+                        audio_proto.audio_buffer.get(), timeout=0.5)
+                except TimeoutError:
+                    continue
+                if ws_send_bytes:
+                    await ws_send_bytes(b'\x01' + pcm)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                _LOGGER.error("Audio broadcast error: %s", e)
+                await asyncio.sleep(0.1)
     except asyncio.CancelledError:
         pass
-    except Exception as e:
-        _LOGGER.error("Audio broadcast error: %s", e)

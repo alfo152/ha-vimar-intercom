@@ -220,9 +220,10 @@ class SRTPContext:
         hdr_len = 12 + cc * 4
 
         if authenticated_portion[0] & 0x10:  # X bit
-            if len(authenticated_portion) > hdr_len + 4:
-                ext_len = struct.unpack_from("!HH", authenticated_portion, hdr_len)
-                hdr_len += 4 + ext_len[1] * 4
+            if len(authenticated_portion) < hdr_len + 4:
+                return None
+            ext_len = struct.unpack_from("!HH", authenticated_portion, hdr_len)
+            hdr_len += 4 + ext_len[1] * 4
 
         if len(authenticated_portion) <= hdr_len:
             return None
@@ -236,14 +237,23 @@ class SRTPContext:
         # Verify auth tag with estimated ROC
         expected_tag = self._compute_auth_tag(authenticated_portion, est_roc)
         if not hmac.compare_digest(auth_tag, expected_tag):
-            # A run ahead not confirmed yet may have wrapped: the next ROC.
-            # Only ahead: behind, old packets from before a wrap would get in.
             if w is None:
-                return None
-            idx = (est_roc + 1) << 16 | seq
-            if idx <= w.top or not hmac.compare_digest(
-                    auth_tag, self._compute_auth_tag(authenticated_portion, est_roc + 1)):
-                return None
+                # First packet of a stream that started near seq 65535 and
+                # wrapped to ROC=1 before the first packet reached us (e.g.
+                # packet loss on the cloud relay or late-joining peer): try
+                # ROC=1 once, requiring full HMAC-SHA1 verification before
+                # seeding the replay window.
+                idx = (1 << 16) | seq
+                if not hmac.compare_digest(
+                        auth_tag, self._compute_auth_tag(authenticated_portion, 1)):
+                    return None
+            else:
+                # A run ahead not confirmed yet may have wrapped: the next ROC.
+                # Only ahead: behind, old packets from before a wrap would get in.
+                idx = (est_roc + 1) << 16 | seq
+                if idx <= w.top or not hmac.compare_digest(
+                        auth_tag, self._compute_auth_tag(authenticated_portion, est_roc + 1)):
+                    return None
 
         # Auth passed: a captured packet sent again is dropped here
         if not self._is_fresh(ssrc, idx):
@@ -264,7 +274,7 @@ class SRTPContext:
         hdr_len = 12 + cc * 4
 
         if rtp_packet[0] & 0x10:  # X bit
-            if len(rtp_packet) > hdr_len + 4:
+            if len(rtp_packet) >= hdr_len + 4:
                 ext_len = struct.unpack_from("!HH", rtp_packet, hdr_len)
                 hdr_len += 4 + ext_len[1] * 4
 

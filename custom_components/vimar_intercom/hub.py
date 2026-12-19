@@ -575,9 +575,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             self._video_ended()
         self._was_busy = busy
         if self._hanging_up and not busy and self._hangup_settle is None and not R.USE_LOCAL_UDP:
-            # The hang-up has ended the call locally; its BYE may still wait
-            # for an answer that never comes on the cloud. On local UDP the
-            # panel does answer the BYE, and it is busy until it has (#41):
+            # The hang-up has ended the call locally; its BYE (and any 407 auth
+            # retry) may still be in flight on the cloud. On local UDP the
+            # panel answers the BYE, and it is busy until it has (#41):
             # there the guard drops only when the BYE is done
             # (_hangup_finished), still within HANGUP_SETTLE for a view.
             try:
@@ -695,6 +695,8 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         LOCAL_UDP_SETTLE), while `still_wanted()`. The cloud call is
         unchanged: at once, 45 s, no retry."""
         if not R.USE_LOCAL_UDP:
+            if not still_wanted():
+                return False, "Not wanted any more"
             return await sip.do_call(target=target, **kw)
         tapped, started = time.monotonic(), None
         tries, last_try = 0, -1e9
@@ -1093,10 +1095,10 @@ class VimarIntercomHub(PlantMessages, RingMedia):
 
         Goes through the same guard as the automatic hang-up: a view opening
         meanwhile waits for this call to end instead of joining it. The BYE
-        runs in the background and this returns once the call has ended
-        locally: the cloud never answers a BYE, and waiting for that answer
-        held the caller for 5 s. A hang-up that fails before the call ends
-        locally raises, as before.
+        (including any cloud 407 auth retry) runs in the background and this
+        returns once the call has ended locally, so waiting for the cloud BYE
+        round-trip never stalls the caller for up to 5 s. A hang-up that fails
+        before the call ends locally raises, as before.
         """
         self._auto_called = False  # chiusa da noi: niente riaggancio automatico
         self._answered_for_viewers = False
@@ -1332,6 +1334,16 @@ class VimarIntercomHub(PlantMessages, RingMedia):
 
     async def _handle_broadcast(self, msg_type, msg):
         _LOGGER.debug("[%s] %s", msg_type, msg)
+        if msg_type == "glare_answered_elsewhere":
+            # Glare race: another device won the ring right as our 200 OK
+            # raised in_call. Arm RING_ELSEWHERE_SETTLE so HomeKit / /av will
+            # not immediately INVITE the busy panel, record the ring outcome,
+            # and hang up through async_hangup() so _hanging_up protects views.
+            self._ring_elsewhere = True
+            self._ring_elsewhere_at = time.monotonic()
+            self._log_outcome("answered_elsewhere")
+            await self.async_hangup()
+            return
         self._update_stats(msg_type, msg)
 
         # The end of an earlier call, arriving after another one started

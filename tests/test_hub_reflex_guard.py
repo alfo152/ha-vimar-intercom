@@ -117,3 +117,38 @@ def test_answered_ring_hangs_up_when_last_other_viewer_leaves(monkeypatch):
     asyncio.run(main())
     assert hung_up == [True]
     assert h._answered_for_viewers is False
+
+
+def test_glare_answered_elsewhere_arms_settle_and_hangs_up_via_hub(monkeypatch):
+    """When glare CANCEL (Reason: SIP;cause=200) crosses 200 OK, hub arms
+    RING_ELSEWHERE_SETTLE and hangs up via async_hangup()."""
+    h = hub_mod.VimarIntercomHub()
+    monkeypatch.setattr(h, "_touch", lambda: None)
+    outcomes = []
+    monkeypatch.setattr(h, "_log_outcome", outcomes.append)
+    hung_up = []
+
+    async def fake_hangup():
+        hung_up.append(True)
+
+    monkeypatch.setattr(h, "async_hangup", fake_hangup)
+    asyncio.run(h._handle_broadcast("glare_answered_elsewhere", "cid-1"))
+    assert h._ring_elsewhere is True
+    assert hub_mod.time.monotonic() - h._ring_elsewhere_at < 2.0
+    assert outcomes == ["answered_elsewhere"]
+    assert hung_up == [True]
+
+
+def test_cloud_call_panel_checks_still_wanted(monkeypatch):
+    """Cloud auto-calls skip sending INVITE if the viewer already left."""
+    h = hub_mod.VimarIntercomHub()
+    monkeypatch.setattr(hub_mod.R, "USE_LOCAL_UDP", False)
+    called = []
+
+    async def fake_call(**_kw):
+        called.append(True)
+        return True, "200"
+
+    monkeypatch.setattr(hub_mod.sip, "do_call", fake_call)
+    ok, msg = asyncio.run(h._call_panel(None, lambda: False))
+    assert ok is False and "Not wanted" in msg and called == []

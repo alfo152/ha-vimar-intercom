@@ -766,13 +766,72 @@ def test_the_audio_broadcast_waits_for_a_call_and_sends_to_the_card(monkeypatch)
 
 
 def test_an_audio_broadcast_error_is_logged(monkeypatch, caplog):
-    async def broken(data):
-        raise RuntimeError("socket gone")
+    """Transient WS broadcast errors are logged and do not kill the broadcast
+    task for subsequent PCM packets."""
+    delivered = []
+    calls = {"n": 0}
+
+    async def flaky(data):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("socket gone")
+        delivered.append(data)
 
     ap = mh.RTPAudioProtocol()
-    ap.audio_buffer.put_nowait(b"pcm")
+    ap.audio_buffer.put_nowait(b"pcm1")
+    ap.audio_buffer.put_nowait(b"pcm2")
     monkeypatch.setattr(mh, "audio_proto", ap)
-    monkeypatch.setattr(mh, "ws_send_bytes", broken)
+    monkeypatch.setattr(mh, "ws_send_bytes", flaky)
+
+    async def run():
+        task = asyncio.create_task(mh._audio_broadcast())
+        while not delivered:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
     with caplog.at_level(logging.ERROR, logger=mh.__name__):
-        asyncio.run(mh._audio_broadcast())
+        asyncio.run(run())
     assert "Audio broadcast error: socket gone" in caplog.text
+    assert delivered == [b"\x01pcm2"]
+
+
+def test_audio_tx_stun_and_pcm_tap_tolerate_oserror_and_tap_exceptions(monkeypatch, caplog):
+    """Transient UDP OSErrors in send_rtp/_send_stun and a failing pcm_tap must
+    not crash _tx_loop, _stun_keepalive, or audio_buffer delivery."""
+    class BrokenTr:
+        def sendto(self, _data, _addr):
+            raise OSError("network unreachable")
+
+    ap = _audio()
+    ap.transport = BrokenTr()
+    ap.send_rtp(b"\xff" * 160)
+    assert ap.tx_count == 0
+    mh._send_stun(ap, "Audio")
+
+    def bad_tap(_pcm):
+        raise ValueError("tap boom")
+
+    monkeypatch.setattr(mh, "pcm_taps", [bad_tap])
+    with caplog.at_level(logging.ERROR, logger=mh.__name__):
+        ap._emit(b"\x00" * 320)
+    assert "Audio PCM tap failed" in caplog.text
+    assert ap.audio_buffer.get_nowait() == b"\x00" * 320
+
+
+def test_rtp_payload_bounds_validates_extension_and_padding():
+    """Shared rtp_payload_bounds rejects malformed extensions and padding and
+    strips valid P=1 padding on both audio and video protocols."""
+    # Valid padding: 3 payload bytes + 2 padding bytes (last byte = 2)
+    valid = struct.pack("!BBHII", 0xA0, 96, 1, 9000, 1) + b"\x41\xaa\xbb\x00\x02"
+    assert mh.rtp_payload_bounds(valid) == (12, 15)
+    # Zero padding (RFC 3550 illegal) and oversized padding -> None
+    assert mh.rtp_payload_bounds(struct.pack("!BBHII", 0xA0, 96, 1, 9000, 1) + b"\x41\x00") is None
+    assert mh.rtp_payload_bounds(struct.pack("!BBHII", 0xA0, 96, 1, 9000, 1) + b"\x41\x99") is None
+    # Truncated extension -> None
+    assert mh.rtp_payload_bounds(struct.pack("!BBHII", 0x90, 96, 1, 9000, 1) + b"\xbe\xde") is None
+    # Video protocol strips trailing P=1 padding before emitting NAL
+    vp = _video()
+    nals = _collect(vp)
+    vp.datagram_received(struct.pack("!BBHII", 0xA0, 96, 1, 9000, 1) + SPS + b"\x00\x00\x03", REMOTE)
+    assert nals == [SPS]

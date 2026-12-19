@@ -7,6 +7,7 @@ libreria crypto usata: servono a garantire che la migrazione da `cryptography` a
 from __future__ import annotations
 
 import base64
+import struct
 
 from custom_components.vimar_intercom.srtp import SRTPContext, _kdf
 
@@ -281,3 +282,34 @@ def test_the_replay_window_follows_the_sequence_wrap_and_each_ssrc():
     assert rx2.unprotect(pkts[65534]) is None
     other = _ctx()
     assert rx.unprotect(other.protect(_rtp_ssrc(1, 2))) is not None
+
+
+def test_first_packet_at_roc_1_succeeds_and_seeds_window():
+    """If the sender started near seq 65535 and wrapped to ROC=1 before the
+    first packet reached us (e.g. cloud loss), unprotect() must try ROC=1
+    instead of permanently locking out the entire stream."""
+    tx, rx = _ctx(), _ctx()
+    # Advance tx across the 16-bit wrap so its next packets are at ROC=1.
+    tx.protect(_rtp(65534))
+    tx.protect(_rtp(65535))
+    pkt0 = tx.protect(_rtp(0))
+    pkt1 = tx.protect(_rtp(1))
+    assert rx.unprotect(pkt0) is not None
+    assert rx.unprotect(pkt1) is not None
+    # Replay of ROC=1 packet is still blocked, and wrong keys still fail.
+    assert rx.unprotect(pkt0) is None and rx.replayed == 1
+    bad_key = SRTPContext(base64.b64encode(bytes(30)).decode())
+    assert bad_key.unprotect(pkt0) is None
+
+
+def test_header_extension_exact_zero_word_and_truncated_bounds():
+    """Zero-word RTP header extension (4 bytes) must protect/unprotect cleanly,
+    and truncated X=1 extension (<4 bytes) must be rejected."""
+    tx, rx = _ctx(), _ctx()
+    # V=2, X=1 -> 0x90; 4-byte extension header with length=0 words + 8-byte payload
+    zero_word_ext = struct.pack("!BBHII", 0x90, 96, 1, 9000, 0x1234) + struct.pack("!HH", 0xBEDE, 0) + b"12345678"
+    protected = tx.protect(zero_word_ext)
+    assert rx.unprotect(protected) == zero_word_ext
+    # Truncated extension (only 2 bytes after fixed header) + 10-byte tag -> rejected
+    trunc = struct.pack("!BBHII", 0x90, 96, 2, 9000, 0x1234) + b"\xbe\xde" + bytes(10)
+    assert rx.unprotect(trunc) is None
