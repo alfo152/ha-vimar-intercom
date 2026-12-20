@@ -103,6 +103,11 @@ class DirectVideo:
         self._last_seq: int | None = None
         self._last_wall = 0.0
         self._last_pkt_mono: float | None = None
+        # Stream minimum-delay wall-clock baseline (our_ts, monotonic_s):
+        # distinguishes genuine same-SSRC encoder clock jumps from a transient
+        # network stall followed by a delayed burst of frames.
+        self._clock_base_ts: int | None = None
+        self._clock_base_at: float | None = None
         # The panel stream we follow. A new SSRC is a new stream (the relay or
         # the encoder restarted), with its own sequence and clock.
         self._panel_ssrc: int | None = None
@@ -163,6 +168,8 @@ class DirectVideo:
             self._anchor = (_ts(last), self._ts_map[_ts(last)])
             self._panel_max_seq = _seq(last)
             self._panel_ssrc = _ssrc(last)
+            self._clock_base_ts = self._last_ts
+            self._clock_base_at = self._last_pkt_mono
             self.stats["backlog"] = len(packets)
         # Without a group nothing is sent yet, and a report now would tie our
         # clock to a moment no packet belongs to: it goes with the first one.
@@ -199,31 +206,58 @@ class DirectVideo:
         anchor_panel, anchor_ours = self._anchor
         delta = (panel_ts - anchor_panel) & _MASK32
         if not ssrc_swapped and self._last_ts is not None and self._last_pkt_mono is not None:
-            dt_wall = max(0.0, time.monotonic() - self._last_pkt_mono)
+            now = time.monotonic()
+            dt_wall = max(0.0, now - self._last_pkt_mono)
             expected = round(dt_wall * _VIDEO_CLOCK)
             raw_our_ts = (anchor_ours + delta) & _MASK32
             dt_rtp = _signed32(raw_our_ts - self._last_ts)
-            skew = dt_rtp - expected
-            if abs(skew) > _CLOCK_JUMP_TICKS:
-                seq_ahead = prev_max_seq is None or _signed16(seq - prev_max_seq) > 0
+            base_wall = max(0.0, now - self._clock_base_at)
+            wall_ts = (self._clock_base_ts + round(base_wall * _VIDEO_CLOCK)) & _MASK32
+            drift = _signed32(raw_our_ts - wall_ts)
+            seq_ahead = prev_max_seq is None or _signed16(seq - prev_max_seq) > 0
+            # Re-anchor only on true clock discontinuities:
+            # - forward jump: BOTH stepped >1.5 s faster than packet-to-packet
+            #   wall time AND landed >1.5 s ahead of the stream's wall-clock
+            #   baseline (never fires on a transient 2 s network stall followed
+            #   by a burst of delayed frames, nor on a missing-frame hole inside
+            #   a delayed burst);
+            # - backward jump / reset: timestamp went backwards >1.5 s (or fell
+            #   below the anchor on a forward sequence, e.g. reset to 0 early).
+            jumped_forward = (
+                dt_rtp > expected + _CLOCK_JUMP_TICKS
+                and drift > _CLOCK_JUMP_TICKS
+            )
+            jumped_backward = (
+                dt_rtp < -_CLOCK_JUMP_TICKS
+                or (seq_ahead and dt_rtp < -_FRAME_TICKS and delta > 0x7FFFFFFF)
+            )
+            if jumped_forward or jumped_backward:
                 if seq_ahead:
                     # Same-SSRC encoder clock jump or reset: re-anchor cleanly
-                    # to wall-clock elapsed time instead of spiking RR jitter
-                    # or dropping all subsequent frames on a reset to 0.
-                    step = max(_FRAME_TICKS, min(_CLOCK_MAX_STEP_TICKS, expected))
+                    # to the stream's wall-clock baseline instead of spiking RR
+                    # jitter or dropping all subsequent frames on a reset to 0.
+                    wall_step = _signed32(wall_ts - self._last_ts)
+                    step = max(_FRAME_TICKS, min(_CLOCK_MAX_STEP_TICKS, wall_step))
                     next_ts = (self._last_ts + step) & _MASK32
                     self._anchor = (panel_ts, next_ts)
                     self._ts_map.clear()
+                    self._clock_base_ts = next_ts
+                    self._clock_base_at = now
                     anchor_panel, anchor_ours = self._anchor
                     delta = 0
                     _LOGGER.info(
                         "HomeKit: panel video clock jumped by %+.2f s on same SSRC, re-anchoring",
-                        skew / _VIDEO_CLOCK,
+                        (dt_rtp - expected) / _VIDEO_CLOCK,
                     )
                 else:
                     # Late straggler from before a recent clock jump (either direction).
                     self.stats["late_dropped"] += 1
                     return
+            elif 0 < drift <= _CLOCK_JUMP_TICKS:
+                # Gently track minimum-delay arrival (absorbs fast oscillators
+                # or an initially delayed packet without drifting).
+                self._clock_base_ts = raw_our_ts
+                self._clock_base_at = now
         if delta > 0x7FFFFFFF:
             # Older than the anchor and not among those sent: backlog.
             self.stats["late_dropped"] += 1
@@ -249,6 +283,8 @@ class DirectVideo:
             self._seq_off = (self._last_seq + 1 - _seq(packet)) & 0xFFFF
         self._ts_map.clear()
         self._panel_max_seq = None
+        self._clock_base_ts = None
+        self._clock_base_at = None
 
     def _count_upstream(self, seq: int) -> None:
         """Gaps in the panel sequence: packets that never reach us."""
@@ -302,6 +338,9 @@ class DirectVideo:
             self._last_ts = our_ts
             self._last_wall = time.time()
             self._last_pkt_mono = time.monotonic()
+            if self._clock_base_ts is None:
+                self._clock_base_ts = our_ts
+                self._clock_base_at = self._last_pkt_mono
 
     def _sender_report(self) -> bytes:
         now = time.time()

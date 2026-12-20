@@ -260,8 +260,14 @@ class Transcoder:
         self._in_at: OrderedDict[int, float] = OrderedDict()
         self._record_delay = True
         # Live wall-clock continuity tracker for same-SSRC encoder clock jumps.
+        # _last_live_ts/_last_live_at track the previous frame; _clock_base_ts/
+        # _clock_base_at track the stream's minimum-delay wall-clock baseline
+        # so a transient network stall followed by a delayed burst (even with
+        # missing frames inside the burst) never triggers a false re-anchor.
         self._last_live_ts: int | None = None
         self._last_live_at: float | None = None
+        self._clock_base_ts: int | None = None
+        self._clock_base_at: float | None = None
         self._out_first_ts: int | None = None
         self.frame_delays: list[float] = []
         # The latest decoded picture, as JPEG (SNAPSHOT_FPS).
@@ -465,8 +471,11 @@ class Transcoder:
         if live_ts_off is not None:
             self._in_rtp.ts_off = (self._in_rtp.ts_off + live_ts_off) & 0xFFFFFFFF
         if self._in_rtp.last is not None:
+            now = time.monotonic()
             self._last_live_ts = self._in_rtp.last[1]
-            self._last_live_at = time.monotonic()
+            self._last_live_at = now
+            self._clock_base_ts = self._last_live_ts
+            self._clock_base_at = now
         self._ready = True
         if self._on_ready:
             self._on_ready()    # anchor to the live stream, at the same instant
@@ -567,18 +576,35 @@ class Transcoder:
                 if ssrc_swapped or self._last_live_ts is None or self._last_live_at is None:
                     self._last_live_ts = out_ts
                     self._last_live_at = now
+                    self._clock_base_ts = out_ts
+                    self._clock_base_at = now
                 else:
                     dt_wall = max(0.0, now - self._last_live_at)
                     expected = round(dt_wall * 90000)
                     dt_rtp = _signed32(out_ts - self._last_live_ts)
-                    skew = dt_rtp - expected
-                    if abs(skew) > VIDEO_CLOCK_JUMP_TICKS:
+                    base_wall = max(0.0, now - self._clock_base_at)
+                    wall_ts = (self._clock_base_ts + round(base_wall * 90000)) & 0xFFFFFFFF
+                    drift = _signed32(out_ts - wall_ts)
+                    # Only re-anchor on genuine clock discontinuities:
+                    # - forward jump: BOTH stepped >1.5 s faster than packet-to-packet
+                    #   wall time AND landed >1.5 s ahead of the stream's wall-clock
+                    #   baseline (rules out delayed bursts after a network stall and
+                    #   missing-frame holes inside a delayed burst);
+                    # - backward jump / reset: timestamp went backwards >1.5 s.
+                    jumped_forward = (
+                        dt_rtp > expected + VIDEO_CLOCK_JUMP_TICKS
+                        and drift > VIDEO_CLOCK_JUMP_TICKS
+                    )
+                    jumped_backward = dt_rtp < -VIDEO_CLOCK_JUMP_TICKS
+                    if jumped_forward or jumped_backward:
                         seq_ahead = prev_head is None or _signed16(out_seq - prev_head) > 0
                         if seq_ahead:
                             # Same-SSRC encoder clock jump or reset: re-anchor
-                            # ts_off to wall-clock elapsed time so ffmpeg's
-                            # -fps_mode passthrough emits continuous timestamps.
-                            step = max(FRAME_TICKS, min(VIDEO_CLOCK_MAX_STEP_TICKS, expected))
+                            # ts_off to the stream's wall-clock baseline so
+                            # ffmpeg's -fps_mode passthrough emits continuous
+                            # timestamps without locking in stall drift.
+                            wall_step = _signed32(wall_ts - self._last_live_ts)
+                            step = max(FRAME_TICKS, min(VIDEO_CLOCK_MAX_STEP_TICKS, wall_step))
                             target_ts = (self._last_live_ts + step) & 0xFFFFFFFF
                             self._in_rtp.ts_off = (
                                 self._in_rtp.ts_off + target_ts - out_ts
@@ -590,18 +616,27 @@ class Transcoder:
                             out_ts = target_ts
                             self._last_live_ts = target_ts
                             self._last_live_at = now
+                            self._clock_base_ts = target_ts
+                            self._clock_base_at = now
                             _LOGGER.info(
                                 "Transcoder: panel video clock jumped by %+.2f s on same SSRC, re-anchoring",
-                                skew / 90000,
+                                (dt_rtp - expected) / 90000,
                             )
                         else:
                             # Late straggler from before a recent clock jump
                             # (either direction): drop it and preserve AvRtp.last.
                             self._in_rtp.last = prev_last
                             return
-                    elif _signed32(out_ts - self._last_live_ts) >= 0:
-                        self._last_live_ts = out_ts
-                        self._last_live_at = now
+                    else:
+                        if 0 < drift <= VIDEO_CLOCK_JUMP_TICKS:
+                            # Gently track minimum-delay arrival so fast
+                            # oscillators or an initially delayed packet never
+                            # accumulate false positive drift over time.
+                            self._clock_base_ts = out_ts
+                            self._clock_base_at = now
+                        if _signed32(out_ts - self._last_live_ts) >= 0:
+                            self._last_live_ts = out_ts
+                            self._last_live_at = now
         else:
             out = packet
         try:

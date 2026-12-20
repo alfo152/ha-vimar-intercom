@@ -587,6 +587,25 @@ class VimarDoorbell(Camera):
         self._transcoder = None
         hkm.remove_video_sink(tc.feed, tc.video_proto)
         prefix, gop = hkm.gop_for_direct_video()
+        prefix_list, gop_list = list(prefix), list(gop)
+        if prefix_list and gop_list and len(gop_list[0]) >= 12:
+            # _stap_a() copies gop[0]'s RTP sequence number. Place synthetic
+            # prefix packets immediately before gop[0] in sequence space (as
+            # DirectVideo.begin() and Transcoder.begin() do) so feeding
+            # prefix + gop to video.on_live() never sends two different
+            # payloads under the same SRTP index (which causes AES-CTR IV
+            # reuse and libsrtp replay-dropping the IDR start).
+            first_seq = struct.unpack_from("!H", gop_list[0], 2)[0]
+            shifted = []
+            for i, pkt in enumerate(prefix_list):
+                if len(pkt) >= 12:
+                    b = bytearray(pkt)
+                    struct.pack_into("!H", b, 2, (first_seq - len(prefix_list) + i) & 0xFFFF)
+                    shifted.append(bytes(b))
+                else:
+                    shifted.append(pkt)
+            prefix_list = shifted
+        replay = prefix_list + gop_list
         for info in list(self.sessions.values()):
             if info.get("stopping") or info.get("video_tc") is not tc:
                 continue
@@ -594,7 +613,7 @@ class VimarDoorbell(Camera):
             if video is None:
                 continue
             tc.remove_sink(video.on_live)
-            for pkt in list(prefix) + list(gop):
+            for pkt in replay:
                 video.on_live(pkt)
             hkm.add_video_sink(video.on_live)
             info.pop("video_tc", None)

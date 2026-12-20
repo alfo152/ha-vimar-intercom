@@ -581,18 +581,19 @@ def test_same_ssrc_clock_jump_and_reset_reanchor_smoothly(rig, monkeypatch, capl
             run(fn, *args)
 
     at(100.0, dv.begin, BACKLOG, [])
-    at(100.067, dv.on_live, panel(106, 27000, P1, marker=True))
+    t1 = 100.0 + 1 / 15
+    at(t1, dv.on_live, panel(106, 27000, P1, marker=True))
 
     # Same-SSRC +20 s jump after 0.8 s pause (6 missed packets): re-anchors to +0.8 s.
     jumped = 27000 + 20 * 90000
-    at(100.867, dv.on_live, panel(113, jumped, IDR_A))
-    at(100.867, dv.on_live, panel(114, jumped, IDR_B, marker=True))
+    at(t1 + 0.8, dv.on_live, panel(113, jumped, IDR_A))
+    at(t1 + 0.8, dv.on_live, panel(114, jumped, IDR_B, marker=True))
     # Pre-jump straggler (old seq 107, old ts): dropped cleanly.
-    at(100.867, dv.on_live, panel(107, 33000, P2, marker=True))
-    # Next normal frame after jump: +6000 ticks.
-    at(100.934, dv.on_live, panel(115, jumped + 6000, P1, marker=True))
+    at(t1 + 0.8, dv.on_live, panel(107, 33000, P2, marker=True))
+    # Next normal frame after jump: +6000 ticks (exact 1/15 s).
+    at(t1 + 0.8 + 1 / 15, dv.on_live, panel(115, jumped + 6000, P1, marker=True))
     # Same-SSRC backward reset to 0 after 0.5 s: re-anchors instead of freezing.
-    at(101.434, dv.on_live, panel(118, 0, P2, marker=True))
+    at(t1 + 0.8 + 1 / 15 + 0.5, dv.on_live, panel(118, 0, P2, marker=True))
 
     rtp, _ = received()
     assert dv.stats["late_dropped"] == 1
@@ -615,4 +616,64 @@ def test_same_ssrc_clock_jump_and_reset_reanchor_smoothly(rig, monkeypatch, capl
     phone.sendto(dv.phone_rtcp.protect(rr), ours)
     loop.run_until_complete(asyncio.sleep(0.05))
     assert "RR jitter peak 500 ms" in caplog.text
+
+
+def test_network_stall_and_delayed_burst_does_not_shift_clock(rig, monkeypatch, caplog):
+    """A 2 s network stall followed by the delayed frames arriving in a burst
+    must NOT trigger clock re-anchoring (which would push video ~2 s ahead for
+    the rest of the call). Also verifies a missing-frame hole inside a delayed
+    burst does not re-anchor, while an early reset-to-0 (<1.5 s) still does."""
+    import logging
+
+    dv, received, run, _phone, _ours, _loop = rig
+    caplog.set_level(logging.INFO, logger=video.__name__)
+    clock = [100.0]
+
+    def at(t: float, fn, *args):
+        clock[0] = t
+        with monkeypatch.context() as mp:
+            mp.setattr(video.time, "monotonic", lambda: clock[0])
+            run(fn, *args)
+
+    # Start clean on live frames at 25 fps (3600 ticks / 40 ms per frame).
+    at(100.00, dv.begin, [], [])
+    at(100.00, dv.on_live, panel(100, 900_000, IDR_A, marker=True))
+    # Slightly early packet (+10 ms ahead of baseline) gently tracks oscillator.
+    at(100.03, dv.on_live, panel(101, 903_600, P1, marker=True))
+    at(100.08, dv.on_live, panel(102, 907_200, P2, marker=True))
+
+    # 2.0 s network stall: 50 queued frames (100.12 .. 102.08) arrive in 50 ms.
+    for i in range(1, 51):
+        at(102.08 + i * 0.001, dv.on_live, panel(102 + i, 907_200 + i * 3600, P1, marker=True))
+
+    # 4.0 s stall followed by a delayed burst containing a 2.0 s missing-frame hole:
+    # the jump from +40 ms to +2.04 s is still behind wall clock, so no re-anchor.
+    at(106.13, dv.on_live, panel(153, 907_200 + 51 * 3600, P2, marker=True))
+    at(106.131, dv.on_live, panel(154, 907_200 + 101 * 3600, P1, marker=True))
+    at(106.14, dv.on_live, panel(155, 907_200 + 150 * 3600, P2, marker=True))
+
+    rtp, _ = received()
+    assert "clock jumped by" not in caplog.text
+    assert dv.stats["late_dropped"] == 0
+    # Unshifted timestamps: frame 152 (index 52) is exactly +50*3600 ticks after frame 102 (index 2).
+    assert (ts(rtp[52]) - ts(rtp[2])) & 0xFFFFFFFF == 50 * 3600
+    assert (ts(rtp[55]) - ts(rtp[2])) & 0xFFFFFFFF == 150 * 3600
+
+    # Early reset to 0 (<1.5 s after start on a fresh DirectVideo): must re-anchor
+    # instead of dropping every subsequent frame under delta > 0x7FFFFFFF.
+    dv._panel_ssrc = None
+    dv._anchor = None
+    dv._last_ts = None
+    dv._last_pkt_mono = None
+    dv._clock_base_ts = None
+    dv._clock_base_at = None
+    dv._panel_max_seq = None
+    dv._ts_map.clear()
+    at(200.0, dv.on_live, panel(1, 50_000, IDR_A, marker=True))
+    at(200.5, dv.on_live, panel(2, 95_000, P1, marker=True))
+    at(200.6, dv.on_live, panel(3, 0, P2, marker=True))
+    rtp2, _ = received()
+    assert len(rtp2) == 3
+    assert "clock jumped by" in caplog.text
+    assert (ts(rtp2[2]) - ts(rtp2[1])) & 0xFFFFFFFF == int(0.1 * 90000)
 

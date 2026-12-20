@@ -704,13 +704,13 @@ def test_transcoder_reanchors_same_ssrc_clock_jump_and_drops_old_straggler(monke
     assert len(sent) == before_count
     assert t._in_rtp.last == prev_last
 
-    # Next 15 fps frame advances smoothly by +6000 ticks.
-    clock[0] = 103.907
+    # Next 15 fps frame advances smoothly by +6000 ticks (exact 1/15 s).
+    clock[0] = 103.84 + 1 / 15
     t.feed(mk(112, jumped_raw + 6000))
     assert st.unpack_from("!I", sent[-1], 4)[0] == expected_ts + 6000
 
     # Same-SSRC backward reset to 0 after 0.5 s also re-anchors smoothly.
-    clock[0] = 104.407
+    clock[0] = 103.84 + 1 / 15 + 0.5
     t.feed(mk(115, 0))
     assert st.unpack_from("!I", sent[-1], 4)[0] == expected_ts + 6000 + int(0.5 * 90000)
 
@@ -722,4 +722,57 @@ def test_transcoder_reanchors_same_ssrc_clock_jump_and_drops_old_straggler(monke
     t2.begin()
     t2.feed(mk(1, 50000))
     assert t2._last_live_ts == 50000
+
+
+def test_transcoder_stall_and_delayed_burst_does_not_shift_clock(monkeypatch, caplog):
+    """A 2 s network stall followed by queued frames arriving in a burst must
+    NOT trigger same-SSRC clock re-anchoring (otherwise video stays ~2 s ahead
+    for the rest of the call). A 2 s missing-frame hole inside a 4 s delayed
+    burst also stays unshifted because it is still behind wall clock."""
+    import logging
+    import struct as st
+
+    sent: list[bytes] = []
+
+    class CaptureFeed:
+        def sendto(self, data, _addr):
+            sent.append(data)
+
+        def close(self):
+            pass
+
+    def mk(seq, ts_val, ssrc=0x1111):
+        return st.pack("!BBHII", 0x80, 96, seq, ts_val, ssrc) + b"\x41\x00"
+
+    clock = [100.0]
+    monkeypatch.setattr(tc.time, "monotonic", lambda: clock[0])
+    caplog.set_level(logging.INFO, logger=tc.__name__)
+
+    t = tc.Transcoder(None, None)
+    t._feed.close()
+    t._feed = CaptureFeed()
+    t._backlog_fn = lambda: ([], [mk(100, 900_000)])
+    t.begin()
+
+    # Slightly early packet (+10 ms ahead of baseline) gently tracks oscillator.
+    clock[0] = 100.03
+    t.feed(mk(101, 903_600))
+    clock[0] = 100.08
+    t.feed(mk(102, 907_200))
+
+    # 2.0 s network stall: 50 queued frames arrive in a 50 ms burst.
+    for i in range(1, 51):
+        clock[0] = 102.08 + i * 0.001
+        t.feed(mk(102 + i, 907_200 + i * 3600))
+    assert st.unpack_from("!I", sent[-1], 4)[0] == 907_200 + 50 * 3600
+
+    # 4.0 s stall followed by a delayed burst with a 2.0 s missing-frame hole.
+    clock[0] = 106.13
+    t.feed(mk(153, 907_200 + 51 * 3600))
+    clock[0] = 106.131
+    t.feed(mk(154, 907_200 + 101 * 3600))
+    clock[0] = 106.14
+    t.feed(mk(155, 907_200 + 150 * 3600))
+    assert st.unpack_from("!I", sent[-1], 4)[0] == 907_200 + 150 * 3600
+    assert "clock jumped by" not in caplog.text
 

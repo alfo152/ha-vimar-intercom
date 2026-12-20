@@ -2456,6 +2456,96 @@ def test_unexpected_transcoder_exit_falls_views_back_to_direct_video(transcoding
     asyncio.run(scenario())
 
 
+def test_unexpected_transcoder_exit_with_real_direct_video_has_unique_srtp_seqs(transcoding, acc, monkeypatch):
+    """End-to-end fallback with a real DirectVideo + SRTP decryptor: _stap_a()
+    copies gop[0]'s sequence number, so _on_transcoder_exit() must shift the
+    prefix sequence right before gop[0] before feeding on_live(); otherwise
+    both STAP-A and gop[0] encrypt under the same SRTP index and iOS drops
+    the start of the IDR."""
+    import base64
+    import os
+    import socket
+    import struct
+
+    from custom_components.vimar_intercom.homekit_video import DirectVideo
+    from custom_components.vimar_intercom.srtp import SRTPContext
+
+    a, _procs, gate = acc
+    key_b64 = base64.b64encode(os.urandom(30)).decode()
+
+    def rtp(seq: int, ts_val: int, ssrc: int, payload: bytes, marker: bool = False) -> bytes:
+        return struct.pack("!BBHII", 0x80, (0x80 if marker else 0) | 96, seq, ts_val, ssrc) + payload
+
+    sps, pps = b"\x67\x42\xc0\x1f", b"\x68\xce\x3c\x80"
+    idr_a = rtp(400, 90000, 0x12345678, b"\x7c\x85\xaa\xbb")
+    idr_b = rtp(401, 90000, 0x12345678, b"\x7c\x45\xcc\xdd", marker=True)
+    p_frm = rtp(402, 96000, 0x12345678, b"\x41\x9a\x01", marker=True)
+    stap = hk.hkm._stap_a(sps, pps, idr_a)
+    assert struct.unpack_from("!H", stap, 2)[0] == 400
+    monkeypatch.setattr(hk.hkm, "gop_for_direct_video", lambda: ([stap], [idr_a, idr_b, p_frm]))
+
+    async def scenario():
+        phone = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        phone.bind(("127.0.0.1", 0))
+        phone.setblocking(False)
+        ours = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ours.bind(("127.0.0.1", 0))
+        dv = DirectVideo(ours, phone.getsockname(), key_b64, ssrc=0xABCDEF01, payload_type=99)
+        await dv.open()
+        # Simulate live frames already flowing from the transcoder (different SSRC).
+        tc_p0 = rtp(10, 3000, 0x77777777, b"\x65\x88\x00", marker=True)
+        tc_p1 = rtp(11, 9000, 0x77777777, b"\x41\x9a\x00", marker=True)
+        dv.begin([tc_p0], [])
+        dv.on_live(tc_p1)
+
+        info = session()
+        a.sessions = {"s1": info}
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        assert await a.start_stream(info, {"width": 640, "height": 480, "fps": 15, "v_max_bitrate": 299})
+        tc = a._transcoder
+        # Swap the real DirectVideo into the session as the transcoder sink.
+        old_fake = info["video"]
+        tc.remove_sink(old_fake.on_live)
+        tc.add_sink(dv.on_live)
+        info["video"] = dv
+
+        a._on_transcoder_exit(tc)
+        await asyncio.sleep(0.05)
+
+        rx_srtp = SRTPContext(key_b64)
+        decrypted = []
+        while True:
+            try:
+                raw = phone.recv(4096)
+            except BlockingIOError:
+                break
+            if raw[1] in (200, 201, 202, 203):
+                continue
+            plain = rx_srtp.unprotect(raw)
+            assert plain is not None, "SRTP decryption failed or duplicate replay index!"
+            decrypted.append(plain)
+
+        # 2 transcoder packets + 1 STAP-A + 3 panel GOP packets = 6 unique packets
+        assert len(decrypted) == 6
+        seqs = [struct.unpack_from("!H", p, 2)[0] for p in decrypted]
+        assert len(set(seqs)) == 6
+        for prev_s, cur_s in zip(seqs, seqs[1:], strict=False):
+            assert ((cur_s - prev_s) & 0xFFFF) == 1
+        # Verify the 4 fallback packets arrived intact in order: STAP-A, IDR_A, IDR_B, P
+        assert decrypted[2][12:] == stap[12:]
+        assert decrypted[3][12:] == idr_a[12:]
+        assert decrypted[4][12:] == idr_b[12:]
+        assert decrypted[5][12:] == p_frm[12:]
+
+        await dv.stop()
+        phone.close()
+        info["video"] = old_fake
+        await a.stop_stream(info)
+
+    asyncio.run(scenario())
+
+
 def test_ring_without_early_media_opens_in_talk_mode_and_answers_on_open(acc, monkeypatch):
     """A 180 Ringing (no early media) opens AudioTap+AudioBridge in Talk mode
     (so Talk can answer) and answers immediately when answer_on_open is set."""
