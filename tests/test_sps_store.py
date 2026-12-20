@@ -267,11 +267,45 @@ def test_ring_and_outgoing_view_sps_are_isolated_per_panel(monkeypatch):
 
         # /av SDP must use own_only=True so a first 720x576 ring on another
         # panel never embeds a 320x240 outgoing view's sprop-parameter-sets.
+        import os as _os
         vp2.set_panel("55001", incoming=True)
-        with open(av_stream._write_av_sdp()) as f:
-            assert f"sprop-parameter-sets={b64(sps_ring)},{b64(pps_ring)}" in f.read()
+        p1 = av_stream._write_av_sdp()
+        try:
+            with open(p1) as f:
+                assert f"sprop-parameter-sets={b64(sps_ring)},{b64(pps_ring)}" in f.read()
+        finally:
+            _os.unlink(p1)
         vp2.set_panel("55999", incoming=True)
-        with open(av_stream._write_av_sdp()) as f:
-            assert "sprop-parameter-sets=" not in f.read()
+        p2 = av_stream._write_av_sdp()
+        try:
+            with open(p2) as f:
+                assert "sprop-parameter-sets=" not in f.read()
+        finally:
+            _os.unlink(p2)
 
     asyncio.run(s())
+
+
+def test_restore_sps_pps_delayed_save_survives_video_proto_unload(monkeypatch):
+    """The delayed save callback must bind its originating video_proto locally
+    so unloading (media.video_proto = None) before the 5 s timer fires never
+    raises AttributeError."""
+    saved_fn = []
+
+    class DelayStore:
+        async def async_load(self):
+            return None
+
+        def async_delay_save(self, fn, _delay):
+            saved_fn.append(fn)
+
+    vp = media.RTPVideoProtocol()
+    monkeypatch.setattr(media, "video_proto", vp)
+    asyncio.run(media.restore_sps_pps(DelayStore()))
+    vp.set_panel("55001")
+    vp._emit_nal(SPS)
+    vp._emit_nal(PPS)
+    assert len(saved_fn) == 1
+    monkeypatch.setattr(media, "video_proto", None)
+    data = saved_fn[0]()
+    assert data == {"panels": {"55001": {"sps": b64(SPS), "pps": b64(PPS)}}}

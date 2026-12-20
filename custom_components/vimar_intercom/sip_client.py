@@ -278,9 +278,9 @@ def _gen(prefix="z9hG4bK"):
     return f"{prefix}{secrets.token_hex(4)}"
 
 
-def _next_cseq():
+def _next_cseq(min_seq: int | None = None):
     global cseq_counter
-    cseq_counter += 1
+    cseq_counter = max(cseq_counter + 1, min_seq) if min_seq is not None else cseq_counter + 1
     return cseq_counter
 
 
@@ -299,7 +299,19 @@ _proxy_challenge: str | None = None
 AUTH_RETRIES = 2   # tetto ai tentativi autenticati di una richiesta (INVITE, INFO)
 
 
-def _retry_auth(challenge: str, tries: int, last: str | None) -> bool:
+def _auth_challenge(code: int, hdrs: dict) -> tuple[str, str]:
+    """Return ``(challenge, header_name)`` matching RFC 3261 §22.2–22.3:
+    401 Unauthorized -> WWW-Authenticate / Authorization;
+    407 Proxy Authentication Required -> Proxy-Authenticate / Proxy-Authorization.
+    """
+    if code == 401:
+        ch = hdrs.get("www-authenticate", "") or hdrs.get("proxy-authenticate", "")
+        return ch, "Authorization"
+    ch = hdrs.get("proxy-authenticate", "") or hdrs.get("www-authenticate", "")
+    return ch, "Proxy-Authorization"
+
+
+def _retry_auth(challenge: str, tries: int, last: str | None, *, cache_proxy: bool = True) -> bool:
     """Vale la pena rimandare la richiesta con questa sfida? Al primo 407 sì; dopo
     solo se il proxy dice stale=true o cambia nonce, e mai oltre AUTH_RETRIES.
     Dal campo (2F, 28/09): ~40 INVITE in 3,5 s, uno per ogni 407 ritrasmesso."""
@@ -310,7 +322,8 @@ def _retry_auth(challenge: str, tries: int, last: str | None) -> bool:
         p, q = _challenge_params(challenge), _challenge_params(last)
         if p.get("stale", "").lower() != "true" and p.get("nonce") == q.get("nonce"):
             return False
-    _proxy_challenge = challenge
+    if cache_proxy:
+        _proxy_challenge = challenge
     return True
 
 
@@ -896,7 +909,8 @@ _T2 = 4.0   # intervallo massimo (s)
 
 
 async def _send_request(msg: str, cid: str, timeout: float = 15,
-                        on_sent=None) -> list[str]:
+                        on_sent=None, *, queue: asyncio.Queue | None = None,
+                        keep_queue: bool = False) -> list[str]:
     """Invia una richiesta non-INVITE e ne raccoglie le risposte fino alla finale.
 
     Due differenze rispetto a `send()` + `_wait_final()`:
@@ -910,8 +924,14 @@ async def _send_request(msg: str, cid: str, timeout: float = 15,
       ritrasmette.
 
     on_sent: called once the request has left, before waiting for the answer.
+    queue/keep_queue: let a multi-step transaction (e.g. authenticated BYE)
+    own a dedicated queue across retries without an earlier caller popping it.
     """
-    q = pending_responses.setdefault(cid, asyncio.Queue())
+    if queue is not None:
+        q = queue
+        pending_responses[cid] = q
+    else:
+        q = pending_responses.setdefault(cid, asyncio.Queue())
     # La coda di un dialogo (BYE) raccoglie anche i 200 degli INFO di keyframe:
     # conta solo la risposta con il CSeq di questa richiesta.
     want = _parse(msg)[1].get("cseq", "").split()
@@ -954,7 +974,8 @@ async def _send_request(msg: str, cid: str, timeout: float = 15,
             if isinstance(kind, int) and kind >= 200:
                 break
     finally:
-        pending_responses.pop(cid, None)
+        if not keep_queue and pending_responses.get(cid) is q:
+            pending_responses.pop(cid, None)
     return results
 
 
@@ -1183,7 +1204,7 @@ async def send_message(target_uri, body_text, extra_headers=None, timeout=15):
     # Come l'app ufficiale (MakeCallModel/SystemMsg): Call-ID = 10 caratteri alfanumerici
     cid = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
 
-    def _msg(auth=None, seq=1):
+    def _msg(auth=None, seq=1, auth_hdr="Proxy-Authorization"):
         branch = _gen()
         m = (f"MESSAGE {target_uri} SIP/2.0\r\n"
              f"{_via_line(branch)}"
@@ -1201,7 +1222,7 @@ async def send_message(target_uri, body_text, extra_headers=None, timeout=15):
             for k, v in extra_headers.items():
                 m += f"{k}: {v}\r\n"
         if auth:
-            m += f"Proxy-Authorization: {auth}\r\n"
+            m += f"{auth_hdr}: {auth}\r\n"
         m += (f"Content-Type: text/plain\r\n"
               f"Content-Length: {_clen(body_text)}\r\n\r\n{body_text}")
         return m
@@ -1212,13 +1233,14 @@ async def send_message(target_uri, body_text, extra_headers=None, timeout=15):
         if code and code < 200:
             continue
         if code in (401, 407):
-            ch = hdrs.get("proxy-authenticate", "") or hdrs.get("www-authenticate", "")
+            ch, auth_hdr = _auth_challenge(code, hdrs)
             if not ch:
                 return False, f"Auth vuoto ({code})", code
-            _retry_auth(ch, 0, None)  # memorizza la sfida: gli INFO di keyframe partono autenticati
+            _retry_auth(ch, 0, None, cache_proxy=(code == 407))
             auth = _make_auth("MESSAGE", target_uri, ch)
             try:
-                answers = await _send_request(_msg(auth=auth, seq=_next_cseq()), cid, timeout=timeout)
+                answers = await _send_request(
+                    _msg(auth=auth, seq=_next_cseq(), auth_hdr=auth_hdr), cid, timeout=timeout)
             except OSError as e:  # the signed MESSAGE may have left before the error
                 return False, f"Send failed after the 407: {e}", None
             for r2 in answers:
@@ -1276,7 +1298,7 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
     vimar_callid = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
     inv_branch = ""
 
-    def _inv(auth=None, seq=1):
+    def _inv(auth=None, seq=1, auth_hdr="Proxy-Authorization"):
         nonlocal inv_branch
         branch = inv_branch = _gen()
         m = (f"INVITE {target_uri} SIP/2.0\r\n"
@@ -1295,7 +1317,7 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
              f"Session-Expires: 600;refresher=uas\r\n"
              f"Min-SE: 90\r\n")
         if auth:
-            m += f"Proxy-Authorization: {auth}\r\n"
+            m += f"{auth_hdr}: {auth}\r\n"
         m += (f"Mobile-IMEI: {R.DEVICE_IMEI}\r\n"
               f"MyName: {R.DEVICE_NAME}\r\n"
               f"X-Call-ID: {vimar_callid}\r\n"
@@ -1347,25 +1369,31 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
 
     cur_seq, inv_msg, retx, retx_iv, retx_at = 0, "", False, _T1, 0.0
     trying_at, rang = None, False  # for ring_timeout
+    early_remote = None  # validated 183 SDP for this transaction (in case 200 omits SDP)
 
-    async def _invite(auth=None):
+    async def _invite(auth=None, auth_hdr="Proxy-Authorization"):
         nonlocal cur_seq, inv_msg, retx, retx_iv, retx_at, trying_at
         trying_at = None  # a new INVITE (after a challenge): its own 100
         cur_seq = _next_cseq()
-        inv_msg = _inv(auth=auth, seq=cur_seq)
+        inv_msg = _inv(auth=auth, seq=cur_seq, auth_hdr=auth_hdr)
         await send(inv_msg)
         # UDP: l'INVITE si ritrasmette finché arriva una risposta qualsiasi (Timer A,
         # RFC 3261 §17.1.1.2). Perso il primo, "Vedi esterno" aspettava 45 s.
         retx, retx_iv = bool(R.USE_LOCAL_UDP), _T1
         retx_at = time.monotonic() + retx_iv
 
-    # Register the response queue BEFORE sending the INVITE and keep _invite()
-    # inside try/finally so (a) fast LAN replies arriving during send() or
-    # broadcast() are never dropped as stale, and (b) a send failure always
-    # clears `calling` and the queue instead of wedging all future calls.
-    q = pending_responses.setdefault(cid, asyncio.Queue())
+    # Register a dedicated response queue BEFORE sending the INVITE and only
+    # pop it on exit if it is still ours: if _close_orphan_invite or do_hangup
+    # replaces pending_responses[cid] with its own BYE queue, our finally block
+    # must never delete the BYE's queue before its cloud 407 challenge arrives.
+    q = asyncio.Queue()
+    pending_responses[cid] = q
     deadline = time.monotonic() + (answer_timeout or 45)
     auth_tries, last_ch = 0, None
+
+    def _release_q() -> None:
+        if pending_responses.get(cid) is q:
+            pending_responses.pop(cid, None)
 
     try:
         await _invite()
@@ -1412,7 +1440,7 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
                     rang = True
                 if code == 183 and body:
                     with contextlib.suppress(ValueError):  # media fuori LAN: ignorato
-                        call_state["remote_sdp"] = _remote_media(body)
+                        early_remote = call_state["remote_sdp"] = _remote_media(body)
                 continue
 
             if code in (401, 407):
@@ -1422,23 +1450,23 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
                 await send(_ack(ttag, rseq, _via_branch(hdrs)))
                 if rseq != cur_seq:
                     continue  # ritrasmissione di una sfida già soddisfatta: solo l'ACK
-                ch = hdrs.get("proxy-authenticate", "") or hdrs.get("www-authenticate", "")
+                ch, auth_hdr = _auth_challenge(code, hdrs)
                 if not ch:
-                    pending_responses.pop(cid, None)
+                    _release_q()
                     _set_calling(False)
                     return False, f"Auth vuoto ({code})"
-                if not _retry_auth(ch, auth_tries, last_ch):
+                if not _retry_auth(ch, auth_tries, last_ch, cache_proxy=(code == 407)):
                     _LOGGER.error("INVITE: %d dopo %d tentativi autenticati, mi fermo", code, auth_tries)
-                    pending_responses.pop(cid, None)
+                    _release_q()
                     _set_calling(False)
                     return False, f"Autenticazione rifiutata ({code})"
                 auth_tries, last_ch = auth_tries + 1, ch
-                await _invite(_make_auth("INVITE", target_uri, ch))
+                await _invite(_make_auth("INVITE", target_uri, ch), auth_hdr=auth_hdr)
                 continue
 
             if 200 <= code < 300:
                 try:
-                    remote = _remote_media(body) if body else None
+                    remote = _remote_media(body) if body else early_remote
                 except ValueError as e:  # UDP locale: SDP verso indirizzi fuori LAN
                     _LOGGER.error("200 OK rifiutato: %s", e)
                     await _close_orphan_invite(code, hdrs)  # ACK + BYE
@@ -1481,27 +1509,41 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
                         return False, "Media non avviato"
                     if not calling:
                         return await _annullata(acked=False)
-                await send(_ack(ttag, cur_seq))
+                try:
+                    await send(_ack(ttag, cur_seq))
+                except Exception as e:
+                    # Media already started before ACK; roll it back so failed
+                    # calls never leave active RTP/STUN/frame_grabber behind.
+                    _LOGGER.error("ACK send failed after 200 OK (%s): tearing down media", e)
+                    await media.stop_media()
+                    if call_state["call_id"] == cid:
+                        _clear_call_state()
+                    return False, f"ACK non inviato: {e}"
                 if not calling:
                     return await _annullata(acked=True)
 
                 _set_in_call(True)
                 _set_calling(False)
                 await broadcast("call_started", "Connesso!")
-                # Request keyframe immediately — no delay
-                await send_keyframe_request()
-                pending_responses.pop(cid, None)
+                # Request keyframe immediately — best-effort optimization after
+                # connection: a send failure here must not turn a connected call
+                # into an auto-call failure.
+                try:
+                    await send_keyframe_request()
+                except Exception as e:  # noqa: BLE001
+                    _LOGGER.debug("Initial keyframe INFO failed: %s", e)
+                _release_q()
                 return True, "Connesso!"
 
             if code >= 300:
                 _LOGGER.error("INVITE rejected: %d", code)
                 await _close_orphan_invite(code, hdrs)  # ACK nella transazione dell'INVITE
-                pending_responses.pop(cid, None)
+                _release_q()
                 _set_calling(False)
                 reason = first.split(" ", 2)[2] if first.count(" ") >= 2 else str(code)
                 return False, f"{code} {reason}"
 
-        pending_responses.pop(cid, None)
+        _release_q()
         _set_calling(False)
         stalled = bool(ring_timeout and trying_at is not None and not rang
                        and time.monotonic() < deadline)
@@ -1519,10 +1561,9 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
         return False, "Timeout (45s)"
     finally:
         # Ogni uscita dalla transazione — return, timeout o eccezione sollevata
-        # da parse_sdp()/setup_media() dopo il 200 OK — deve liberare la coda e
-        # azzerare `calling`: senza questo il flag resta True per sempre e la
-        # guardia a inizio funzione blocca ogni chiamata successiva.
-        pending_responses.pop(cid, None)
+        # da parse_sdp()/setup_media() dopo il 200 OK — deve liberare la nostra
+        # coda (senza mai togliere quella di un BYE subentrato) e azzerare `calling`.
+        _release_q()
         _set_calling(False)
 
 
@@ -1592,7 +1633,7 @@ async def _send_keyframe_request():
             '</to_encoder></vc_primitive></media_control>')
     seq = 0
 
-    def _info(auth=None):
+    def _info(auth=None, auth_hdr="Proxy-Authorization"):
         nonlocal seq
         seq = _next_cseq()
         m = (
@@ -1605,7 +1646,7 @@ async def _send_keyframe_request():
             f"Call-ID: {cid}\r\n"
             f"CSeq: {seq} INFO\r\n")
         if auth:
-            m += f"Proxy-Authorization: {auth}\r\n"
+            m += f"{auth_hdr}: {auth}\r\n"
         m += (f"Content-Type: application/media_control+xml\r\n"
               f"Content-Length: {_clen(body)}\r\n\r\n{body}")
         return m
@@ -1664,11 +1705,11 @@ async def _send_keyframe_request():
             if not isinstance(code, int) or code < 200:
                 continue
             if code in (401, 407):
-                ch = hdrs.get("proxy-authenticate", "") or hdrs.get("www-authenticate", "")
-                if _retry_auth(ch, auth_tries, last_ch):
+                ch, auth_hdr = _auth_challenge(code, hdrs)
+                if _retry_auth(ch, auth_tries, last_ch, cache_proxy=(code == 407)):
                     auth_tries, last_ch = auth_tries + 1, ch
-                    await send(_info(auth=_make_auth("INFO", info_target, ch)))
-                    _LOGGER.debug("Re-sent INFO with Proxy-Authorization after %d", code)
+                    await send(_info(auth=_make_auth("INFO", info_target, ch), auth_hdr=auth_hdr))
+                    _LOGGER.debug("Re-sent INFO with %s after %d", auth_hdr, code)
                     continue  # e si aspetta la risposta di QUESTO INFO (seq nuovo)
             elif code in (405, 501):
                 # Peer explicitly refuses SIP INFO picture_fast_update (e.g.
@@ -1725,7 +1766,10 @@ async def _send_authenticated_bye(
     def _bye_msg(auth=None, auth_hdr="Proxy-Authorization"):
         nonlocal first_cseq
         if first_cseq is not None:
-            seq, first_cseq = first_cseq, None
+            # Advance the global counter at least past start_cseq so a 401/407
+            # retry never reuses the initial BYE's CSeq number.
+            seq = _next_cseq(min_seq=first_cseq)
+            first_cseq = None
         else:
             seq = _next_cseq()
         m = (f"BYE {target_uri} SIP/2.0\r\n"
@@ -1747,6 +1791,10 @@ async def _send_authenticated_bye(
     auth_hdr = "Proxy-Authorization"
     auth_tries, last_ch = 0, None
     sent_cb = on_sent
+    # Own a dedicated response queue for the full BYE + 401/407 retry cycle so
+    # an enclosing do_call()'s finally block cannot delete it before 407 lands.
+    bye_q = asyncio.Queue()
+    pending_responses[cid] = bye_q
     _active_byes.add(cid)
     try:
         while cid not in _peer_closed_cids:
@@ -1755,7 +1803,8 @@ async def _send_authenticated_bye(
                 break
             # Come le altre non-INVITE: su UDP ritrasmesso finché la targa risponde.
             resps = await _send_request(
-                _bye_msg(auth=auth, auth_hdr=auth_hdr), cid, timeout=rem, on_sent=sent_cb)
+                _bye_msg(auth=auth, auth_hdr=auth_hdr), cid, timeout=rem,
+                on_sent=sent_cb, queue=bye_q, keep_queue=True)
             sent_cb = None
             final = None
             for r in resps:
@@ -1767,11 +1816,10 @@ async def _send_authenticated_bye(
                 break
             code, hdrs = final
             if code in (401, 407):
-                ch = (hdrs.get("www-authenticate" if code == 401 else "proxy-authenticate", "")
-                      or hdrs.get("proxy-authenticate", "") or hdrs.get("www-authenticate", ""))
-                if _retry_auth(ch, auth_tries, last_ch) and cid not in _peer_closed_cids:
+                ch, next_hdr = _auth_challenge(code, hdrs)
+                if _retry_auth(ch, auth_tries, last_ch, cache_proxy=(code == 407)) and cid not in _peer_closed_cids:
                     auth_tries, last_ch = auth_tries + 1, ch
-                    auth_hdr = "Authorization" if code == 401 else "Proxy-Authorization"
+                    auth_hdr = next_hdr
                     auth = _make_auth("BYE", target_uri, ch)
                     _LOGGER.debug("Re-sending BYE with %s after %d", auth_hdr, code)
                     continue
@@ -1787,6 +1835,8 @@ async def _send_authenticated_bye(
     finally:
         if sent_cb is not None:
             sent_cb()
+        if pending_responses.get(cid) is bye_q:
+            pending_responses.pop(cid, None)
         _active_byes.discard(cid)
         _peer_closed_cids.discard(cid)
 
@@ -1854,7 +1904,7 @@ async def do_options(target=None):
     ftag = _gen("")
     cid = _gen("opt-")
 
-    def _msg(auth=None, seq=1):
+    def _msg(auth=None, seq=1, auth_hdr="Proxy-Authorization"):
         branch = _gen()
         m = (f"OPTIONS {target} SIP/2.0\r\n"
              f"{_via_line(branch)}"
@@ -1867,7 +1917,7 @@ async def do_options(target=None):
              f"User-Agent: {C.USER_AGENT}\r\n"
              f"Accept: application/sdp\r\n")
         if auth:
-            m += f"Proxy-Authorization: {auth}\r\n"
+            m += f"{auth_hdr}: {auth}\r\n"
         return m + "Content-Length: 0\r\n\r\n"
 
     try:
@@ -1878,11 +1928,11 @@ async def do_options(target=None):
             if code and code < 200:
                 continue
             if code in (401, 407):
-                ch = hdrs.get("proxy-authenticate", "") or hdrs.get("www-authenticate", "")
+                ch, auth_hdr = _auth_challenge(code, hdrs)
                 if not ch:
                     return False, "Auth vuoto"
                 pending_responses.setdefault(cid, asyncio.Queue())
-                await send(_msg(auth=_make_auth("OPTIONS", target, ch), seq=_next_cseq()))
+                await send(_msg(auth=_make_auth("OPTIONS", target, ch), seq=_next_cseq(), auth_hdr=auth_hdr))
                 for r2 in await _wait_final(cid):
                     c2 = _parse(r2)[0]
                     if c2 and c2 < 200:
@@ -2008,6 +2058,9 @@ async def handle_incoming_invite(raw):
 
     my_tag = _gen("")
 
+    old_timer = pending_incoming.pop("timer", None)
+    if old_timer:
+        old_timer.cancel()
     pending_incoming.update(
         active=True, cid=cid, branch=_via_branch(hdrs), from_hdr=from_hdr, to_hdr=to_hdr,
         cseq=cseq, via_block=via_block, my_tag=my_tag,
@@ -2050,8 +2103,12 @@ async def handle_incoming_invite(raw):
             try:
                 await send(resp)
             except Exception:
-                await media.stop_media()
-                pending_incoming["early"] = False
+                # Provisional 183 never left: close this unestablished ring so
+                # pending_incoming["active"] cannot stay stuck True forever.
+                if ringing(cid):
+                    await _end_ring()
+                else:
+                    await media.stop_media()
                 raise
             if not ringing(cid) and not in_call:
                 await media.stop_media()
@@ -2061,12 +2118,24 @@ async def handle_incoming_invite(raw):
         else:
             resp = f"SIP/2.0 180 Ringing\r\n{head}Content-Length: 0\r\n\r\n"
             pending_incoming.update(sdp=None, resp=resp)
-            await send(resp)
+            try:
+                await send(resp)
+            except Exception:
+                if ringing(cid):
+                    await _end_ring()
+                raise
     else:
         resp = f"SIP/2.0 180 Ringing\r\n{head}Content-Length: 0\r\n\r\n"
         pending_incoming["resp"] = resp
-        await send(resp)
+        try:
+            await send(resp)
+        except Exception:
+            if ringing(cid):
+                await _end_ring()
+            raise
 
+    if not ringing(cid):
+        return
     # CANCEL perso (UDP, riavvio del PBX): l'anteprima non deve restare accesa per sempre.
     pending_incoming["timer"] = asyncio.get_running_loop().call_later(
         RING_MAX_S, lambda: _spawn(_ring_timeout(cid), "Ring timeout failed"))
@@ -2231,7 +2300,15 @@ async def do_answer_incoming():
         early_open = any(proto is not None and proto.remote_addr
                          for proto in (media.audio_proto, media.video_proto))
         if not (p["early"] and early_open):
-            await media.setup_media(remote, SDP._local_crypto_key, SDP._local_video_crypto_key)
+            try:
+                await media.setup_media(remote, SDP._local_crypto_key, SDP._local_video_crypto_key)
+            except Exception:
+                # 200 OK already left and in_call is True, so leaving this
+                # unhandled would skip call_started (no 5-min hub safety timer)
+                # and leave an untimed active call with broken media.
+                _LOGGER.exception("Media setup failed after answering 200 OK: hanging up")
+                await do_hangup()
+                return False, "Media non avviato"
         else:
             media.enable_tx()  # l'anteprima riceveva soltanto
 

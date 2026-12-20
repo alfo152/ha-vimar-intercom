@@ -152,3 +152,25 @@ def test_cloud_call_panel_checks_still_wanted(monkeypatch):
     monkeypatch.setattr(hub_mod.sip, "do_call", fake_call)
     ok, msg = asyncio.run(h._call_panel(None, lambda: False))
     assert ok is False and "Not wanted" in msg and called == []
+
+
+def test_silenced_switch_hangup_clears_ring_answered_for_door_routing(monkeypatch):
+    """Hanging up inside sip.silenced() (WS panel switch) suppresses call_ended
+    broadcast, so async_hangup/async_call must still clear _ring_answered and
+    not route a subsequent door command through OPEN_CURRENT."""
+    h = hub_mod.VimarIntercomHub()
+    monkeypatch.setattr(h, "_touch", lambda: None)
+
+    async def fake_bye(on_local_end=None):
+        if on_local_end:
+            on_local_end()
+
+    monkeypatch.setattr(hub_mod.sip, "do_hangup", fake_bye)
+    h._ring_answered = True
+
+    async def main():
+        with hub_mod.sip.silenced():
+            await h.async_hangup()
+
+    asyncio.run(main())
+    assert h._ring_answered is False

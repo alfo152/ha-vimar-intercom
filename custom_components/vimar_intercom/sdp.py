@@ -211,15 +211,33 @@ def _refused_block(line: dict) -> str:
 
 
 def _answer_fits(answer: str, offer: dict | None) -> bool:
-    """Whether a previous answer still answers `offer`: the same m-lines in
-    the same order, and no live line where the offer has port 0."""
+    """Whether a previous answer still answers `offer`: same m-lines in order,
+    same live/disabled state per line, and matching security/suite/H.264 PT."""
     if not offer or not offer.get("order"):
         return True  # no SDP in the re-INVITE: the old session stands
     ours = _sdp_lines(answer)
     kinds = _offered_kinds(offer)
     if [media for media, _ in ours] != [offer[k].get("media", k) for k in kinds]:
         return False
-    return all(offer[k]["port"] or not live for k, (_, live) in zip(kinds, ours, strict=False))
+    ans = parse_sdp(answer)
+    for k, (_, live) in zip(kinds, ours, strict=False):
+        sec = offer[k]
+        if k in ("audio", "video"):
+            want_live = bool(sec.get("port")) and not sec.get("refused")
+            if want_live != live:
+                return False
+            if want_live:
+                a_sec = ans[k]
+                if bool(a_sec.get("secure")) != bool(sec.get("secure")):
+                    return False
+                if a_sec.get("crypto_suite") != sec.get("crypto_suite"):
+                    return False
+                if k == "video" and sec.get("fmts"):
+                    if not (set(a_sec.get("fmts") or ()) & set(sec["fmts"])):
+                        return False
+        elif live:
+            return False
+    return True
 
 
 def _sdp_lines(sdp_text: str) -> list[tuple[str, bool]]:

@@ -207,6 +207,12 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
     è RTP in chiaro (caso di default su questo impianto).
     Also forwards RTP to a secondary port for AV ffmpeg."""
 
+    # Cap on a single FU-A reassembly buffer (a 720p/1080p IDR is ~30-120 KB;
+    # 512 KB prevents unbounded memory growth if a peer streams fragments
+    # without an END marker) and maximum assembly lifetime.
+    _FUA_MAX_BYTES = 512 * 1024
+    _FUA_MAX_AGE = 2.0
+
     def __init__(self):
         self.transport = None
         self.remote_addr = None
@@ -417,6 +423,12 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
     RESYNC_BACK = 5
     BACK_REORDER = 16  # the relay reorders by up to 15 places
 
+    # Cap on a single FU-A reassembly buffer (a 720p/1080p IDR is ~30-120 KB;
+    # 512 KB prevents unbounded memory growth if a peer streams fragments
+    # without an END marker) and maximum assembly lifetime.
+    _FUA_MAX_BYTES = 512 * 1024
+    _FUA_MAX_AGE = 2.0
+
     def __init__(self):
         self.transport = None
         self.remote_addr = None
@@ -442,6 +454,7 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         # FU-A reassembly buffer
         self._fua_buf = bytearray()
         self._fua_started = False
+        self._fua_started_at = 0.0
         self._fua_expected_seq = None  # Track RTP seq for FU-A continuity
         # Ordered NAL send queue — preserves SPS→PPS→IDR order
         self._nal_queue: asyncio.Queue | None = None
@@ -806,6 +819,7 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                 self._fua_buf = bytearray([nal_header])
                 self._fua_buf.extend(fragment)
                 self._fua_started = True
+                self._fua_started_at = time.monotonic()
                 self._fua_expected_seq = (seq + 1) & 0xFFFF
                 if nal_unit_type in (5, 7, 8) or self.pkt_count <= 20:
                     _LOGGER.debug("FU-A START seq=%d nalType=%d fragSize=%d",
@@ -818,6 +832,14 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                 # Un frammento mancante = NAL col buco: mai emetterlo (vedi _lost).
                 if self._fua_expected_seq is not None and seq != self._fua_expected_seq:
                     self._lost(f"FU-A: attesa seq {self._fua_expected_seq}, arrivata {seq}")
+                    self._fua_buf = bytearray()
+                    self._fua_started = False
+                    self._fua_expected_seq = None
+                    return
+                if (len(self._fua_buf) + len(fragment) > self._FUA_MAX_BYTES
+                        or (self._fua_started_at
+                            and time.monotonic() - self._fua_started_at > self._FUA_MAX_AGE)):
+                    self._lost("FU-A: limite dimensione o durata superato")
                     self._fua_buf = bytearray()
                     self._fua_started = False
                     self._fua_expected_seq = None
@@ -1047,9 +1069,12 @@ async def restore_sps_pps(store) -> None:
                 "": (base64.b64decode(saved["sps"]), base64.b64decode(saved["pps"]))}
         except (TypeError, KeyError, ValueError):
             pass  # niente di salvato (o rotto): si aspetta la targa come prima
-    video_proto.on_sps_pps = lambda: store.async_delay_save(
+    # Bind `vp` locally so the delayed save callback cannot hit AttributeError
+    # if unload sets global `video_proto = None` during the 5 s delay.
+    vp = video_proto
+    vp.on_sps_pps = lambda: store.async_delay_save(
         lambda: {"panels": {k: {"sps": base64.b64encode(s).decode(), "pps": base64.b64encode(p).decode()}
-                            for k, (s, p) in video_proto._ps_by_panel.items()}}, 5)
+                            for k, (s, p) in vp._ps_by_panel.items()}}, 5)
 
 
 def panel_id(uri: str | None) -> str | None:
@@ -1139,13 +1164,29 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         audio_proto.tx_buf.clear()
         audio_proto.tx_count = 0
         # La targa dice sendonly/inactive: non vuole ricevere la nostra voce.
-        audio_proto.tx_enabled = not early and audio.get("dir") not in ("sendonly", "inactive")
+        # Kept separately from `early` so enable_tx() on answer preserves it.
+        audio_proto._tx_allowed = audio.get("dir") not in ("sendonly", "inactive")
+        audio_proto.tx_enabled = not early and audio_proto._tx_allowed
         _LOGGER.info("Audio: dir=%s fmts=%s tx=%s", audio.get("dir", "sendrecv"),
                      fmts, audio_proto.tx_enabled)
         audio_proto.send_stun()
         rtcp_lines.append(("audio", RTP_AUDIO_PORT, aip, audio["port"], remote_audio_key))
         _mode = "SRTP" if audio_proto.srtp_rx else "RTP"
         await broadcast("log", f"Audio {_mode} → {aip}:{audio['port']}")
+    elif audio_proto:
+        # Audio line removed or refused (m=audio 0 or unsupported crypto suite
+        # on re-INVITE): clear remote target, SRTP keys, and TX permission so
+        # _tx_loop never keeps transmitting audio to the previous destination.
+        audio_proto.remote_addr = None
+        audio_proto.tx_enabled = False
+        audio_proto._tx_allowed = False
+        audio_proto.tx_buf.clear()
+        audio_proto.pkt_count = 0
+        audio_proto._a_ssrc = audio_proto._a_next = audio_proto._a_last = None
+        audio_proto._a_buf.clear()
+        audio_proto._a_late = 0
+        audio_proto.srtp_rx = None
+        audio_proto.srtp_tx = None
 
     if video.get("port") and not video.get("refused") and video_proto:
         vip = video.get("ip", remote_ip)
@@ -1224,7 +1265,7 @@ def _forget_video(vp) -> None:
 def enable_tx():
     """Risposta a uno squillo con anteprima: da qui si manda anche la voce."""
     if audio_proto and audio_proto.remote_addr:
-        audio_proto.tx_enabled = True
+        audio_proto.tx_enabled = bool(getattr(audio_proto, "_tx_allowed", True))
 
 
 async def stop_media():

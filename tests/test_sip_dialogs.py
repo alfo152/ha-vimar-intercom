@@ -421,10 +421,13 @@ def test_do_hangup_407_retry_survives_concurrent_new_call(rete, monkeypatch):
     assert sip.call_state["call_id"] == "call-new", "new call_state preserved"
 
 
-def test_orphan_200_ok_bye_authenticates_on_407(rete):
+def test_orphan_200_ok_bye_authenticates_on_407(rete, monkeypatch):
     """An orphan 200 OK BYE (from a cancelled INVITE) handles 407 without
-    blocking _close_orphan_invite."""
+    blocking _close_orphan_invite, and advances CSeq monotonically across retry."""
     inviati, on_send, _ = rete
+    # Start global cseq_counter at the INVITE's CSeq (3) so the bug where
+    # start_cseq=4 bypassed _next_cseq() and reused 4 on retry would trigger.
+    monkeypatch.setattr(sip, "cseq_counter", 3)
     calls = {"n": 0}
 
     def bye_reply(msg):
@@ -450,6 +453,8 @@ def test_orphan_200_ok_bye_authenticates_on_407(rete):
     assert any(m.startswith("ACK ") for m in inviati)
     byes = [m for m in inviati if m.startswith("BYE ")]
     assert len(byes) == 2 and "Proxy-Authorization: Digest" in byes[1]
+    cseqs = [int(m.split("CSeq: ", 1)[1].split()[0]) for m in byes]
+    assert cseqs[0] == 4 and cseqs[1] > cseqs[0], f"BYE CSeq must increase across 407 retry: {cseqs}"
 
 
 def test_glare_cancel_during_send_200_aborts_call_and_sends_bye(rete, monkeypatch):
@@ -522,10 +527,11 @@ def test_do_call_registers_queue_before_send_and_clears_calling_on_send_error(re
 
 def test_dump_redacts_body_before_truncating():
     """Secrets straddling byte 200 of a SIP body must be redacted before slicing."""
-    secret_body = ("x" * 185) + 'a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:SUPERSECRETKEYDATA0123456789ABCDEF'
+    # Place `inline:SUPERSECRET...` so SUPERSECRET straddles byte 200 (193..204).
+    secret_body = ("x" * 150) + "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:SUPERSECRETKEYDATA0123456789ABCDEF"
     msg = f"INVITE sip:1@x SIP/2.0\r\nCall-ID: c1\r\n\r\n{secret_body}"
     dumped = sip._dump(msg)
-    assert "SUPERSECRET" not in dumped
+    assert "SUPERSECRET" not in dumped and "inline:***" in dumped
 
 
 def test_reader_task_recovers_from_dispatch_exception(rete, monkeypatch):
@@ -586,3 +592,192 @@ def test_info_yields_bye_response_immediately_when_call_ended(rete, monkeypatch)
     elapsed, got = asyncio.run(scenario())
     assert elapsed < 0.5
     assert "99 BYE" in got
+
+
+def test_failed_provisional_183_and_180_do_not_wedge_ringing(rete, monkeypatch):
+    """If sending the initial 183 or 180 raises (e.g. TLS dropped mid-write),
+    handle_incoming_invite must clean up pending_incoming['active'] so later
+    rings and outgoing calls are not permanently blocked."""
+    async def fail_send(_msg):
+        raise OSError("tls broken")
+
+    monkeypatch.setattr(sip, "send", fail_send)
+    inv_sdp = (
+        "INVITE sip:60901@10.0.0.2 SIP/2.0\r\n"
+        "Via: SIP/2.0/TLS 1.2.3.4;branch=z9hG4bKprov1\r\n"
+        "From: <sip:55001@x>;tag=p1\r\nTo: <sip:60901@x>\r\n"
+        "Call-ID: cid-prov-183\r\nCSeq: 1 INVITE\r\n"
+        "Content-Type: application/sdp\r\nContent-Length: 48\r\n\r\n"
+        "v=0\r\nc=IN IP4 10.0.0.5\r\nm=audio 4000 RTP/AVP 0\r\n"
+    )
+    with pytest.raises(OSError):
+        asyncio.run(sip.handle_incoming_invite(inv_sdp))
+    assert not sip.ringing()
+
+    inv_nosdp = (
+        "INVITE sip:60901@10.0.0.2 SIP/2.0\r\n"
+        "Via: SIP/2.0/TLS 1.2.3.4;branch=z9hG4bKprov2\r\n"
+        "From: <sip:55001@x>;tag=p2\r\nTo: <sip:60901@x>\r\n"
+        "Call-ID: cid-prov-180\r\nCSeq: 1 INVITE\r\n"
+        "Content-Length: 0\r\n\r\n"
+    )
+    with pytest.raises(OSError):
+        asyncio.run(sip.handle_incoming_invite(inv_nosdp))
+    assert not sip.ringing()
+
+
+def test_cancelled_do_call_preserves_orphan_bye_queue_for_delayed_407(rete, monkeypatch):
+    """When a cancelled outgoing INVITE receives a crossed 200 OK, do_call()'s
+    finally block must NOT remove the background orphan BYE's response queue
+    before the cloud proxy's delayed 407 challenge arrives."""
+    inviati, _, _ = rete
+    monkeypatch.setattr(sip, "registered", True)
+    bye_msgs: list[str] = []
+
+    async def custom_send(msg):
+        inviati.append(msg)
+        method = msg.split(" ", 1)[0]
+        cid = msg.split("Call-ID: ", 1)[1].split("\r\n", 1)[0]
+        if method == "INVITE":
+            # Hangup clears calling while 200 OK lands in do_call's queue.
+            sip._set_calling(False)
+            sip.pending_responses[cid].put_nowait(_risposta(msg, 200, "OK"))
+        elif method == "BYE":
+            bye_msgs.append(msg)
+
+    monkeypatch.setattr(sip, "send", custom_send)
+
+    async def scenario():
+        ok, res = await sip.do_call()
+        assert (ok, res) == (False, "Annullata")
+        assert len(bye_msgs) == 1
+        cid = bye_msgs[0].split("Call-ID: ", 1)[1].split("\r\n", 1)[0]
+        assert cid in sip.pending_responses, "do_call finally must not delete BYE queue"
+        # Delayed cloud 407 arrives AFTER do_call() has already returned.
+        await asyncio.sleep(0.02)
+        await sip._dispatch_message(_chal_407(bye_msgs[0], "n-delayed"))
+        for _ in range(50):
+            if len(bye_msgs) == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert len(bye_msgs) == 2 and "Proxy-Authorization: Digest" in bye_msgs[1]
+        await sip._dispatch_message(_risposta(bye_msgs[1], 200, "OK"))
+        await asyncio.gather(*list(sip._background), return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_do_answer_incoming_hangs_up_when_media_setup_fails(rete, monkeypatch):
+    """If setup_media raises after 200 OK left in do_answer_incoming, hang up
+    cleanly (BYE + in_call=False) instead of leaving an untimed active call."""
+    inviati, on_send, _ = rete
+    on_send["BYE"] = lambda m: [_risposta(m, 200, "OK")]
+
+    async def boom_media(*_a, **_k):
+        raise RuntimeError("bad sdp")
+
+    monkeypatch.setattr(mh, "setup_media", boom_media)
+    sip.pending_incoming.update(
+        active=True, cid="cid-ans-fail", branch="z9hG4bKaf",
+        from_hdr="<sip:55001@x>;tag=p1", to_hdr="<sip:60901@x>",
+        cseq="1 INVITE", via_block="Via: SIP/2.0/TLS 1.2.3.4;branch=z9hG4bKaf\r\n",
+        my_tag="m1", caller_uri="sip:55001@x", caller_tag="p1",
+        body="v=0\r\nc=IN IP4 10.0.0.5\r\nm=audio 4000 RTP/AVP 0\r\n",
+        sdp=None, early=False, contact="sip:55001@x", route_set=[],
+        cancelled=False, cancelled_elsewhere=False,
+    )
+    ok, msg = asyncio.run(sip.do_answer_incoming())
+    assert ok is False and msg == "Media non avviato"
+    assert sip.in_call is False
+    assert any(m.startswith("BYE ") for m in inviati)
+
+
+def test_do_call_rolls_back_media_on_ack_failure_and_survives_info_failure(rete, monkeypatch):
+    """Failed ACK send after 200 OK tears down already-started media; a failed
+    initial keyframe INFO after connection leaves the call connected."""
+    inviati, on_send, _ = rete
+    monkeypatch.setattr(sip, "registered", True)
+    stopped = []
+
+    async def rec_stop():
+        stopped.append(1)
+
+    monkeypatch.setattr(mh, "stop_media", rec_stop)
+    sdp_body = "v=0\r\nc=IN IP4 10.0.0.5\r\nm=audio 4000 RTP/AVP 0\r\n"
+    real_send = sip.send
+
+    async def fail_on_ack(msg):
+        if msg.startswith("ACK "):
+            raise OSError("ack send failed")
+        await real_send(msg)
+
+    on_send["INVITE"] = lambda m: [_risposta(m, 200, "OK", body=sdp_body)]
+    monkeypatch.setattr(sip, "send", fail_on_ack)
+    ok, msg = asyncio.run(sip.do_call())
+    assert ok is False and "ACK" in msg and stopped == [1] and not sip.in_call
+
+    # Now ACK succeeds, but post-connect keyframe INFO fails: call still succeeds.
+    monkeypatch.setattr(sip, "send", real_send)
+
+    async def fail_info():
+        raise OSError("info failed")
+
+    monkeypatch.setattr(sip, "send_keyframe_request", fail_info)
+    ok2, _ = asyncio.run(sip.do_call())
+    assert ok2 is True and sip.in_call is True
+    sip._set_in_call(False)
+
+
+def test_do_call_uses_183_sdp_when_200_omits_body(rete, monkeypatch):
+    """When 183 Session Progress carries SDP and 200 OK omits it, do_call must
+    still set up media from that transaction's validated 183 SDP."""
+    _, on_send, media_aperti = rete
+    monkeypatch.setattr(sip, "registered", True)
+    sdp_body = "v=0\r\nc=IN IP4 10.0.0.5\r\nm=audio 4000 RTP/AVP 0\r\n"
+    on_send["INVITE"] = lambda m: [
+        _risposta(m, 183, "Session Progress", body=sdp_body),
+        _risposta(m, 200, "OK", body=""),
+    ]
+    ok, _ = asyncio.run(sip.do_call())
+    assert ok is True and len(media_aperti) == 1
+    assert media_aperti[0]["audio"]["port"] == 4000
+    sip._set_in_call(False)
+
+
+def test_401_uses_authorization_header_and_preserves_proxy_challenge(rete, monkeypatch):
+    """401 Unauthorized on INVITE/MESSAGE/INFO sends Authorization (not
+    Proxy-Authorization) and does not overwrite cached _proxy_challenge."""
+    inviati, on_send, _ = rete
+    monkeypatch.setattr(sip, "registered", True)
+    monkeypatch.setattr(sip, "_proxy_challenge", 'Digest realm="proxy", nonce="p0"')
+
+    def on_msg(m):
+        if "Authorization:" not in m:
+            hdr = dict(line.split(": ", 1) for line in m.split("\r\n\r\n")[0].split("\r\n")[1:] if ": " in line)
+            return [(f"SIP/2.0 401 Unauthorized\r\nVia: {hdr['Via']}\r\n"
+                     f"From: {hdr['From']}\r\nTo: {hdr['To']}\r\n"
+                     f"Call-ID: {hdr['Call-ID']}\r\nCSeq: {hdr['CSeq']}\r\n"
+                     f'WWW-Authenticate: Digest realm="origin", nonce="o1"\r\n'
+                     f"Content-Length: 0\r\n\r\n")]
+        return [_risposta(m, 200, "OK")]
+
+    on_send["MESSAGE"] = on_msg
+    ok, _, code = asyncio.run(sip.send_message("sip:55001@impianto.example", "OPEN_2F"))
+    assert ok is True and code == 200
+    msgs = [m for m in inviati if m.startswith("MESSAGE ")]
+    assert "Authorization: Digest" in msgs[1] and "Proxy-Authorization:" not in msgs[1]
+    assert sip._proxy_challenge == 'Digest realm="proxy", nonce="p0"'
+
+
+def test_answer_fits_checks_reenabled_lines_and_transport_changes():
+    """_answer_fits must reject re-INVITEs that re-enable a refused line,
+    switch RTP/AVP <-> RTP/SAVP, or change video payload type."""
+    ans_no_vid = "v=0\r\nm=audio 4000 RTP/AVP 0\r\nm=video 0 RTP/AVP 96\r\n"
+    offer_with_vid = sip.parse_sdp("v=0\r\nc=IN IP4 10.0.0.5\r\nm=audio 4000 RTP/AVP 0\r\nm=video 4002 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n")
+    assert not sip._answer_fits(ans_no_vid, offer_with_vid)
+
+    ans_plain = "v=0\r\nm=audio 4000 RTP/AVP 0\r\nm=video 4002 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
+    offer_pt97 = sip.parse_sdp("v=0\r\nc=IN IP4 10.0.0.5\r\nm=audio 4000 RTP/AVP 0\r\nm=video 4002 RTP/AVP 97\r\na=rtpmap:97 H264/90000\r\n")
+    assert not sip._answer_fits(ans_plain, offer_pt97)
+    offer_savp = sip.parse_sdp("v=0\r\nc=IN IP4 10.0.0.5\r\nm=audio 4000 RTP/SAVP 0\r\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\nm=video 4002 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n")
+    assert not sip._answer_fits(ans_plain, offer_savp)

@@ -770,12 +770,15 @@ def test_an_audio_broadcast_error_is_logged(monkeypatch, caplog):
     task for subsequent PCM packets."""
     delivered = []
     calls = {"n": 0}
+    done = None
 
     async def flaky(data):
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError("socket gone")
         delivered.append(data)
+        if done is not None:
+            done.set()
 
     ap = mh.RTPAudioProtocol()
     ap.audio_buffer.put_nowait(b"pcm1")
@@ -784,16 +787,62 @@ def test_an_audio_broadcast_error_is_logged(monkeypatch, caplog):
     monkeypatch.setattr(mh, "ws_send_bytes", flaky)
 
     async def run():
+        nonlocal done
+        done = asyncio.Event()
         task = asyncio.create_task(mh._audio_broadcast())
-        while not delivered:
-            await asyncio.sleep(0.01)
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        try:
+            await asyncio.wait_for(done.wait(), timeout=1.0)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     with caplog.at_level(logging.ERROR, logger=mh.__name__):
         asyncio.run(run())
     assert "Audio broadcast error: socket gone" in caplog.text
     assert delivered == [b"\x01pcm2"]
+
+
+def test_setup_media_resets_removed_audio_and_enable_tx_respects_sendonly(monkeypatch):
+    """A re-INVITE dropping audio (m=audio 0) must clear audio remote_addr/keys/tx;
+    enable_tx() on answer must not override a negotiated sendonly/inactive line."""
+    ap = _audio()
+    vp = _video()
+    ap.transport = _Sock()
+    vp.transport = _Sock()
+    monkeypatch.setattr(mh, "audio_proto", ap)
+    monkeypatch.setattr(mh, "video_proto", vp)
+    monkeypatch.setattr(mh.frame_grabber, "start", lambda _vp: None)
+    monkeypatch.setattr(mh.frame_grabber, "stop", lambda _vp: None)
+
+    async def run():
+        # Early media with peer sendonly: enable_tx() after answer must keep tx off.
+        await mh.setup_media({"conn": "10.0.0.5", "audio": {"port": 4000, "dir": "sendonly"}, "video": {}}, early=True)
+        assert ap.tx_enabled is False
+        mh.enable_tx()
+        assert ap.tx_enabled is False
+        # Re-INVITE removes audio (port 0): remote_addr, keys, tx must be cleared.
+        await mh.setup_media({"conn": "10.0.0.5", "audio": {"port": 0}, "video": {}}, early=False)
+        assert ap.remote_addr is None and ap.tx_enabled is False and ap.srtp_rx is None
+        await mh.stop_media()
+
+    asyncio.run(run())
+
+
+def test_fua_reassembly_enforces_size_and_age_limits(monkeypatch):
+    """Unbounded FU-A continuation fragments without an END marker are dropped
+    once size or age exceeds the safety cap."""
+    vp = _video()
+    nals = _collect(vp)
+    monkeypatch.setattr(vp, "_FUA_MAX_BYTES", 200)
+    # Start fragment (100 bytes) + two continuation fragments pushing past 200 B.
+    vp._depacketize(bytes([0x7C, 0x85]) + b"\xaa" * 100, 1)
+    vp._depacketize(bytes([0x7C, 0x05]) + b"\xbb" * 150, 2)
+    assert vp._fua_started is False and len(vp._fua_buf) == 0 and nals == []
+    # Expired assembly (> _FUA_MAX_AGE) is also discarded cleanly.
+    vp._depacketize(bytes([0x7C, 0x85]) + b"\xaa" * 20, 10)
+    vp._fua_started_at -= vp._FUA_MAX_AGE + 1.0
+    vp._depacketize(bytes([0x7C, 0x45]) + b"\xbb" * 20, 11)
+    assert vp._fua_started is False and nals == []
 
 
 def test_audio_tx_stun_and_pcm_tap_tolerate_oserror_and_tap_exceptions(monkeypatch, caplog):

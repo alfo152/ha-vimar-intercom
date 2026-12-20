@@ -1019,6 +1019,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
 
     async def async_call(self, target: str | None = None) -> tuple[bool, str]:
         self._auto_called = False
+        self._ring_answered = False
         self._explicit_gen += 1
         uri = sip_uri(target) if target else None
         if uri is None or uri == R.INTERCOM:
@@ -1102,8 +1103,10 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         """
         self._auto_called = False  # chiusa da noi: niente riaggancio automatico
         self._answered_for_viewers = False
+        self._ring_answered = False
         self._explicit_gen += 1   # a panel call waiting for its retry is not retried
         self._cancel_call_timeout()
+        self._cancel_keyframe_loop()
         ended = asyncio.Event()
         done = self._begin_hanging_up()
         bye = self._spawn(self._bye(ended.set), "hang-up")
@@ -1153,7 +1156,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # OPEN_2F only when the phonebook has none. An explicit command wins.
         if command:
             body, source = command, "explicit"
-        elif not target and R.DOOR_OPEN_CURRENT and (sip.ringing() or (sip.in_call and self._ring_answered)):
+        elif (not target and R.DOOR_OPEN_CURRENT
+              and (sip.ringing() or (sip.in_call and self._ring_answered
+                                     and sip.call_state.get("incoming") is not False))):
             # Behind a gateway the entrance of the call in progress (#186): a real
             # ring, or a ring HA answered. Not our own outgoing calls (a view, the
             # indoor monitor): the gateway's current entrance may be another door.
