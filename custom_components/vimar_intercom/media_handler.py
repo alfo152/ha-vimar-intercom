@@ -1123,11 +1123,17 @@ def _current_panel() -> str | None:
 
 
 def _is_incoming_call(early: bool = False) -> bool:
-    """True when the current media session belongs to an incoming ring."""
+    """True only during an unanswered incoming ring preview (183 early media).
+
+    Once 200 OK answers a ring, panels like the 40517 honour b=AS:256 and
+    switch from 720x576@25fps to 320x240@15fps — the same active-call profile
+    as an outgoing view — so post-answer SPS/PPS belong under the bare panel
+    key, never under ``<panel>:ring``.
+    """
     if early:
         return True
     from . import sip_client as sip
-    return bool(sip.pending_incoming.get("active") or sip.call_state.get("incoming"))
+    return bool(sip.pending_incoming.get("active"))
 
 
 async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=None,
@@ -1284,6 +1290,14 @@ def enable_tx():
     """Risposta a uno squillo con anteprima: da qui si manda anche la voce."""
     if audio_proto and audio_proto.remote_addr:
         audio_proto.tx_enabled = bool(getattr(audio_proto, "_tx_allowed", True))
+    if video_proto and video_proto.panel and video_proto.panel.endswith(":ring"):
+        # Answering a ring (200 OK) makes panels like the 40517 honour b=AS:256
+        # and switch mid-call from 720x576@25fps to 320x240@15fps. Redirect
+        # subsequent SPS/PPS writes to the bare panel key (keeping _last_sps /
+        # _last_pps intact until the new in-band SPS arrives) so the post-answer
+        # 320x240 SPS never overwrites '<panel>:ring' and turns the next ring's
+        # opening 720x576 IDR snapshot into a corrupt gray blob.
+        video_proto.panel = video_proto.panel[:-5]
 
 
 async def stop_media():

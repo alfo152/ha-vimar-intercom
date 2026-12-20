@@ -341,3 +341,54 @@ def test_legacy_store_without_direction_marker_does_not_poison_outgoing_view(mon
         assert vp2.sps_pps_of("55001", incoming=False) == (sps_view, pps_view)
 
     asyncio.run(s())
+
+
+def test_answering_ring_does_not_overwrite_ring_sps_with_post_answer_resolution(monkeypatch):
+    """Consecutive rings on a 40517: ring 1 starts at 720x576 (183 early media,
+    key '55001:ring'), then 200 OK enables TX and makes the panel switch to
+    320x240 under b=AS:256. enable_tx() must move storage to bare '55001' so
+    the post-answer 320x240 SPS never poisons '55001:ring' and corrupts ring 2's
+    opening 720x576 HomeKit preview snapshot into a gray blob."""
+    sps_ring, pps_ring = SPS + b"\x77", PPS + b"\x88"
+    sps_post_answer, pps_post_answer = SPS + b"\x11", PPS + b"\x22"
+
+    async def s():
+        from custom_components.vimar_intercom import sip_client as sip
+
+        store = FakeStore()
+        vp = media.RTPVideoProtocol()
+        monkeypatch.setattr(media, "video_proto", vp)
+        await media.restore_sps_pps(store)
+
+        # Ring 1 preview (183): learns 720x576 under "55001:ring".
+        vp.set_panel("55001", incoming=True)
+        vp._emit_nal(sps_ring)
+        vp._emit_nal(pps_ring)
+        assert vp.sps_pps_of("55001", incoming=True) == (sps_ring, pps_ring)
+
+        # Ring 1 answered (200 OK): enable_tx() redirects future SPS writes to
+        # bare "55001" while preserving current _last_sps until the switch lands.
+        media.enable_tx()
+        assert vp.panel == "55001"
+        assert vp.sps_pps(own_only=True) == (sps_ring, pps_ring)
+
+        # Panel switches to 320x240 after 200 OK: stored under "55001", NOT ":ring".
+        vp._emit_nal(sps_post_answer)
+        vp._emit_nal(pps_post_answer)
+        assert vp.sps_pps_of("55001", incoming=False) == (sps_post_answer, pps_post_answer)
+        assert vp.sps_pps_of("55001", incoming=True) == (sps_ring, pps_ring)
+
+        # Ring 2 starts immediately after: loads pure 720x576 SPS from "55001:ring".
+        vp.set_panel("55001", incoming=True)
+        assert vp.sps_pps(own_only=True) == (sps_ring, pps_ring)
+        assert vp.sps_pps(own_only=False) == (sps_ring, pps_ring)
+
+        # _is_incoming_call(early=False) returns False for an already-answered
+        # incoming call (pending_incoming closed, call_state["incoming"]=True).
+        monkeypatch.setitem(sip.pending_incoming, "active", False)
+        monkeypatch.setitem(sip.call_state, "incoming", True)
+        assert media._is_incoming_call(early=True) is True
+        assert media._is_incoming_call(early=False) is False
+
+    asyncio.run(s())
+
