@@ -93,6 +93,25 @@ def test_casi_che_passavano_in_chiaro(riga, segreto):
     assert "***" in out
 
 
+@pytest.mark.parametrize("riga", [
+    '{"password": "ab\\"cdSECRET"}',                       # JSON, escaped quote
+    "{'password': 'it\\'s\"SECRET'}",                       # repr with both quotes
+    '[{"PARAM": "token", "VALUE": "x\\"SECRET"}]',
+    '[{"VALUE": "x\\"SECRET", "PARAM": "token"}]',          # the Tab 40507 order
+    '{"srtp_key": "x\\"SECRET"}',
+    "{'key': 'it\\'s\"SECRET'}",
+], ids=["json", "repr", "param-value", "value-param", "json-key", "repr-key"])
+def test_a_secret_with_an_escaped_quote_is_hidden_whole(riga):
+    # The quoted value stopped at the escaped quote: the rest came out in clear
+    # (all of it in the VALUE-before-PARAM form).
+    out = lr.redact(riga)
+    assert "SECRET" not in out and "***" in out
+
+
+def test_a_backslash_before_the_only_closing_quote_still_hides_the_value():
+    assert "abc" not in lr.redact('password="abc\\" user=1')
+
+
 def test_le_virgolette_restano_e_gli_altri_campi_pure():
     out = lr.redact('{"sip_password": "a b", "sip_user": "12345"}')
     assert out == '{"sip_password": "***", "sip_user": "12345"}'
@@ -250,6 +269,42 @@ def test_the_identity_headers_are_masked_without_registration():
 ])
 def test_names_and_caller_ids_in_plant_messages(text, hidden):
     assert hidden not in lr.redact_plant(text)
+
+
+@pytest.mark.parametrize("text", [
+    '{"NAME": "Casa \\"Rossi\\" Mario"}',
+    "{'name': 'D\\'Angelo \"Rossi\"'}",
+    'From: "Anna \\"Rossi\\"" <sip:55001@x>',
+], ids=["json", "repr", "display-name"])
+def test_a_name_with_an_escaped_quote_is_masked_whole(text):
+    # The name stopped at the escaped quote and its rest stayed in clear; a SIP
+    # display name with one was not masked at all.
+    assert "Rossi" not in lr.redact_plant(text)
+
+
+@pytest.mark.parametrize("text", ['\\"' * 30000, '"' + '\\"' * 30000, 'password="' + '\\"' * 30000,
+                                  '"name": "\\"' * 20000, '"a\\" <sip:' * 20000],
+                         ids=["bare", "quoted", "password", "name", "display-name"])
+def test_runs_of_escaped_quotes_stay_fast(text):
+    # A display name read from every escaped quote of a run took 40 s on 60 KB.
+    import time
+    assert _elapsed(text) < 1.0
+    start = time.perf_counter()
+    lr.redact_plant(text)
+    assert time.perf_counter() - start < 1.0
+
+
+def test_a_display_name_ending_in_a_backslash_is_still_masked():
+    assert "Anna" not in lr.redact_plant('From: "Anna\\" <sip:55001@x>')
+
+
+@pytest.mark.parametrize("text", [
+    '{"msg": "INVITE\\r\\nFrom: \\"Anna\\" <sip:55001@x>\\r\\n"}',
+    'x\\"Anna" <sip:55001@x>',
+], ids=["inside-json", "after-a-backslash"])
+def test_a_display_name_inside_an_escaped_string_is_still_masked(text):
+    # A SIP message quoted inside JSON: its display name opens at an escaped quote.
+    assert "Anna" not in lr.redact_plant(text)
 
 
 def test_what_debugging_needs_stays_readable(plant):
@@ -430,3 +485,21 @@ def test_service_addresses_and_panels_stay_readable(text):
     the 2FV2 SGA): reading the log needs them. A 5-digit id outside 6xxxx is a panel's."""
     lr.set_plant_values([])
     assert lr.redact_plant(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    'password="abc\\" token="SECRET"', "password='abc\\' token='SECRET'",
+    'password="abc\\" token="!SECRET"', 'password="abc\\", token: "!SECRET"',
+    '[{"PARAM":"token","VALUE":"abc\\"},{"PARAM":"pwd","VALUE":"SECRET"}]',
+    "{'key': 'abc\\', 'key': 'SECRET'}",
+])
+def test_a_value_ending_in_a_backslash_does_not_uncover_the_next_secret(text):
+    """The backslash is the value's own, not an escape: read as one, the mask ran to
+    the quote opening the next field and left that field's secret in clear."""
+    assert "SECRET" not in lr.redact(text)
+
+
+@pytest.mark.parametrize("text", [
+    '{"NAME": "Anna\\", "NICK": "SECRET"}', '{"NAME":"Anna\\","SIP_ID":"SECRET"}'])
+def test_a_name_ending_in_a_backslash_does_not_uncover_the_next_name(text):
+    assert "SECRET" not in lr.redact_plant(text)

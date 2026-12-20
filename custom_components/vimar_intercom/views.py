@@ -14,7 +14,7 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import Unauthorized
 
-from . import av_passive, av_stream, away_config, ring_log, runtime
+from . import av_passive, av_stream, away_config, ring_log, runtime, validate
 from . import log_buffer as _log_buffer
 from . import media_handler as media
 from . import sip_client as sip
@@ -80,7 +80,7 @@ def _is_local_request(request) -> bool:
         ip = ipaddress.ip_address(peer)
     except ValueError:
         return False
-    return ip.is_private or ip.is_loopback or ip.is_link_local
+    return validate.is_local_ip(ip)
 
 
 

@@ -147,6 +147,29 @@ def test_host_privati_validi(host):
     assert v.is_private_host(host) is True
 
 
+@pytest.mark.parametrize("host", [
+    "[2002:808:808::1]",        # 6to4: a tunnel to the public IPv4 8.8.8.8
+    "[2001:0:808:808::1]",      # Teredo: a tunnel through public IPv4 hosts
+    "[64:ff9b:1::808:808]",     # local-use NAT64: translated to 8.8.8.8
+    "[2001:db8::1]", "[100::1]", "[::]",
+    "[::ffff:8.8.8.8]", "[2606:4700::1111]",
+])
+def test_an_ipv6_address_that_leads_out_of_the_lan_is_not_private(host):
+    """Python's `is_private` is "not globally reachable", which for IPv6 also covers
+    the transition prefixes that carry a public IPv4 address inside (6to4, Teredo,
+    NAT64): fetch_local would send the SIP Digest there, /av took such a peer for
+    a local one. IPv6 is private only as loopback, link-local, unique local
+    (fc00::/7) or a mapped private IPv4."""
+    assert v.is_private_host(host) is False
+
+
+@pytest.mark.parametrize("host", [
+    "[fd12:3456:789a::1]", "[fc00::1]:80", "[fe80::1]", "[::1]", "[::ffff:192.168.1.5]",
+])
+def test_ipv6_addresses_of_the_lan_stay_private(host):
+    assert v.is_private_host(host) is True
+
+
 def test_a_url_python_cannot_split_is_not_a_webhook():
     assert v.http_url("http://[::1") is False
 

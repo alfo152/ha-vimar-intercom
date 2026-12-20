@@ -473,6 +473,10 @@ def test_an_unknown_action_gets_no_answer(views, monkeypatch):
     ("127.0.0.1", {}, True),
     ("192.0.2.20", {}, True),
     ("fe80::1", {}, True),
+    ("fd00::20", {}, True),                            # unique local
+    ("::ffff:192.0.2.20", {}, True),                   # IPv4 peer on a dual-stack socket
+    ("2002:e9fc:1::1", {}, False),                     # 6to4: a public IPv4 host behind it
+    ("2001:0:e9fc:1::1", {}, False),                   # Teredo, the same
     ("233.252.0.1", {}, False),                        # neither private nor loopback
     ("127.0.0.1", {"x-forwarded-for": "192.0.2.9"}, False),  # behind a proxy
     ("127.0.0.1", {"forwarded": "for=192.0.2.9"}, False),
