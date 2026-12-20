@@ -236,19 +236,19 @@ def test_after_a_stall_silence_resumes_after_fill_after(monkeypatch):
     async def scenario():
         tap.attach()
         await _live(tap, 0, 5)
-        stalled_at = time.monotonic()
         for _ in range(100):                     # at most 2 s, on a slow Pi
             if tap.filled:
                 break
             await asyncio.sleep(0.02)
         tap.close()
-        return stalled_at
 
-    stalled_at = asyncio.run(scenario())
+    asyncio.run(scenario())
     assert tap.filled
     voice, silence = tap._sock.sent[4], tap._sock.sent[5]
     assert silence[1][12:] == b"\xff" * 160
-    assert silence[0] - stalled_at >= hkm.AudioTap.FILL_AFTER - 0.03
+    # From the last voice packet's own time: _live sleeps 20 ms after sending it,
+    # so a time taken after _live left only 10 ms of margin (it failed once).
+    assert silence[0] - voice[0] >= hkm.AudioTap.FILL_AFTER - 0.03
     gap = (struct.unpack_from("!I", silence[1], 4)[0]
            - struct.unpack_from("!I", voice[1], 4)[0]) & 0xFFFFFFFF
     # The silence is stamped where it goes out, not right after the voice.
@@ -437,3 +437,135 @@ def test_parameter_sets_of_the_panel_about_to_be_called(monkeypatch):
     vp.set_panel("55001")                                   # the last call was a ring
     assert hkm.parameter_sets("sip:55100@plant.example.test") == (SPS, PPS)
     assert hkm.parameter_sets("sip:55999@plant.example.test") == (None, None)
+    monkeypatch.setattr(media, "video_proto", None)          # no media yet
+    assert hkm.parameter_sets("sip:55100@plant.example.test") == (None, None)
+
+
+# ─── what the taps read out of an RTP packet ────────────────────────────────
+
+def test_nal_types_read_every_form_of_packet():
+    assert hkm._nal_types(rtp(1, b"\x65\x00")) == [5]                     # single NAL
+    stap = b"\x18" + b"".join(len(n).to_bytes(2, "big") + n for n in (SPS, PPS, b"\x65\xaa"))
+    assert hkm._nal_types(rtp(1, stap)) == [7, 8, 5]                      # STAP-A
+    assert hkm._nal_types(rtp(1, bytes([0x7C, 0x85, 0]))) == [5]         # FU-A start
+    assert hkm._nal_types(rtp(1, bytes([0x7C, 0x05, 0]))) == []          # FU-A middle
+    assert hkm._nal_types(rtp(1, bytes([0x7C]))) == []                   # FU-A cut short
+    assert hkm._nal_types(rtp(1, b"")) == [] and hkm._nal_types(b"\x80") == []
+    # Two CSRCs: the NAL starts 8 bytes later, not at the first CSRC's byte.
+    with_csrc = bytes([0x82, 96]) + struct.pack("!HII", 1, 0, 1) + b"\x41" * 8 + b"\x67\x00"
+    assert hkm._nal_types(with_csrc) == [7]
+    assert hkm._nal_types(bytes([0x82, 96]) + struct.pack("!HII", 1, 0, 1) + b"\x41" * 8) == []
+
+
+def test_an_idr_inside_a_stap_a_is_a_keyframe(monkeypatch):
+    stap = b"\x18" + b"".join(len(n).to_bytes(2, "big") + n for n in (SPS, PPS, b"\x65\xaa\xbb"))
+    monkeypatch.setattr(media, "video_proto", FakeVideoProto([rtp(10, stap)]))
+    assert hkm.gop_has_keyframe()
+    prefix, gop = hkm.gop_for_direct_video()
+    assert prefix == [], "the group carries its own SPS"
+
+
+def test_fragments_of_other_frames_and_short_packets_are_not_a_keyframe(monkeypatch):
+    p_start = rtp(10, bytes([0x7C, 0x81]) + b"\xaa" * 20)   # FU-A start, type 1
+    p_end = rtp(11, bytes([0x7C, 0x41]) + b"\xaa" * 20)     # FU-A end, type 1
+    monkeypatch.setattr(media, "video_proto", FakeVideoProto(
+        [rtp(9, b""), rtp(8, b"\x7C"), b"\x80\x60", p_start, p_end]))
+    assert not hkm.gop_has_keyframe()
+
+
+def test_the_video_sink_is_attached_once_and_detached(monkeypatch):
+    proto = FakeVideoProto([])
+    monkeypatch.setattr(media, "video_proto", proto)
+    sink = object()
+    hkm.add_video_sink(sink)
+    hkm.add_video_sink(sink)
+    assert proto.rtp_sinks == [sink]
+    hkm.remove_video_sink(sink)
+    hkm.remove_video_sink(sink)                    # already gone: nothing to do
+    assert proto.rtp_sinks == []
+    monkeypatch.setattr(media, "video_proto", None)
+    hkm.add_video_sink(sink)                       # no media yet: nothing to attach to
+    hkm.remove_video_sink(sink)
+
+
+def test_video_is_ready_only_with_packets_of_an_active_video(monkeypatch):
+    import types
+    proto = FakeVideoProto([rtp(1, b"\x65")])
+    monkeypatch.setattr(media, "video_proto", proto)
+    assert hkm.video_ready(types.SimpleNamespace(video_active=True))
+    assert not hkm.video_ready(types.SimpleNamespace(video_active=False))
+    proto.pkt_count = 0
+    assert not hkm.video_ready(types.SimpleNamespace(video_active=True))
+
+
+def test_the_audio_tap_strips_csrcs_and_the_header_extension(monkeypatch):
+    """What follows the fixed header is not audio: CSRCs and an extension
+    (RFC 3550 5.3.1) forwarded as PCMU are clicks on the phone."""
+    tap = _tap(monkeypatch)
+    pcm = bytes(range(160))
+    ext = struct.pack("!HH", 0xBEDE, 2) + b"\x00" * 8            # 2 words of extension
+    tap._send(bytes([0x91, 0]) + struct.pack("!HII", 1, 0, 7) + b"\x00" * 4 + ext + pcm)
+    tap._send(bytes([0x80, 0]) + struct.pack("!HII", 2, 160, 7) + pcm)
+    assert [p[12:] for _at, p in tap._sock.sent] == [pcm, pcm]
+
+
+def test_the_audio_tap_forwards_pcmu_only(monkeypatch):
+    tap = _tap(monkeypatch)
+    for pt in (8, 101, 0x80 | 101):                            # PCMA, DTMF, DTMF with marker
+        tap._send(bytes([0x80, pt]) + struct.pack("!HII", 1, 0, 7) + b"\x00" * 160)
+    tap._send(bytes([0x80, 0]) + struct.pack("!HII", 1, 0, 7))   # a header and nothing else
+    tap._send(b"\x80\x00\x00")
+    tap._send(bytes([0x90, 0]) + struct.pack("!HII", 1, 0, 7) + struct.pack("!HH", 0, 50))
+    assert tap._sock.sent == []
+
+
+def test_a_panel_clock_that_jumps_ahead_is_restamped(monkeypatch):
+    """Same SSRC, clock 2 s ahead: sent with the old offset, the phone would
+    hold its audio back by those 2 s. It is tied to our clock again."""
+    tap = _tap(monkeypatch)
+    for n in range(3):
+        tap._send(_voice(n, 1000 + n * 160))
+    tap._send(_voice(3, 1000 + 3 * 160 + 2 * 8000))
+    ts = [t for _at, t in _stamps(tap)]
+    assert 0 < hkm._signed32(ts[3] - ts[2]) <= 8000, ts
+
+
+def test_an_oversized_or_unreadable_photo_is_skipped_for_an_older_one(tmp_path, monkeypatch):
+    import json
+    rl = hkm.ring_log
+    old, big, gone = ("squillo_20260929_101010_000.jpg", "squillo_20260929_111010_000.jpg",
+                      "squillo_20260929_121010_000.jpg")
+    (tmp_path / old).write_bytes(b"\xff\xd8old\xff\xd9")
+    (tmp_path / big).write_bytes(b"\x00" * (hkm._PHOTO_MAX + 1))
+    (tmp_path / gone).write_bytes(b"\xff\xd8gone\xff\xd9")
+    (tmp_path / rl.RING_LOG).write_text(json.dumps(
+        [{"time": "1", "photo": old}, {"time": "2", "photo": big}, {"time": "3", "photo": gone}]))
+    monkeypatch.setattr(hkm.R, "SNAPSHOT_DIR", str(tmp_path))
+    real_open = open
+
+    def no_read(path, *a, **kw):
+        if str(path).endswith(gone):
+            raise PermissionError(path)
+        return real_open(path, *a, **kw)
+
+    monkeypatch.setattr("builtins.open", no_read)
+    assert hkm.last_ring_photo() == b"\xff\xd8old\xff\xd9"
+
+
+def test_the_audio_tap_attaches_once_and_cleans_up(monkeypatch):
+    class Proto:
+        rtp_sinks: list = []
+
+    proto = Proto()
+    proto.rtp_sinks = []
+    monkeypatch.setattr(media, "audio_proto", proto)
+    tap = hkm.AudioTap()
+    tap.attach()
+    tap.attach()
+    assert proto.rtp_sinks == [tap._send]
+    path = tap.sdp_path
+    assert os.path.exists(path)
+    tap.close()
+    assert proto.rtp_sinks == [] and not os.path.exists(path)
+    tap._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    tap.close()                                    # twice: the file is already gone

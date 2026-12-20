@@ -252,6 +252,35 @@ def test_a_full_audio_buffer_keeps_the_newest_voice():
     assert items.count(b"old") == ap.audio_buffer.maxsize - 1
 
 
+def _broken_sink(_rtp_packet):
+    raise RuntimeError("HomeKit view closing")
+
+
+def test_an_audio_sink_that_raises_does_not_cost_the_call_its_voice(caplog):
+    """The HomeKit tap is a sink on the call's audio: its failure must not take
+    the voice away from the card, /av or the other sinks."""
+    ap = _audio()
+    got = []
+    ap.rtp_sinks.extend([_broken_sink, got.append])
+    ap.ffmpeg_av_sock = _Sock()
+    ap.forward_av = True
+    ap.datagram_received(_rtp(b"\x00" * 160), REMOTE)
+    assert len(got) == 1 and len(ap.ffmpeg_av_sock.sent) == 1
+    assert ap.audio_buffer.get_nowait() == mh.ulaw_decode(b"\x00" * 160)
+    assert "Audio RTP sink failed" in caplog.text
+
+
+def test_a_video_sink_that_raises_does_not_cost_the_call_its_video(caplog):
+    vp = _video()
+    nals = _collect(vp)
+    got = []
+    vp.rtp_sinks.extend([_broken_sink, got.append])
+    vp.datagram_received(_rtp(SPS, pt=96), REMOTE)
+    vp.datagram_received(_rtp(PPS, pt=96, seq=2), REMOTE)
+    assert nals == [SPS, PPS] and len(got) == 2
+    assert "Video RTP sink failed" in caplog.text
+
+
 def test_no_voice_goes_out_without_a_transport():
     ap = _audio()
     seq = ap.rtp_seq

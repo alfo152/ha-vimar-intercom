@@ -322,3 +322,124 @@ def test_late_packets_of_the_old_stream_are_dropped_not_followed_back(rig):
     dv._old_until = 0.0
     run(dv.on_live, panel(200, 90000, P1, marker=True, ssrc=old))
     assert dv._panel_ssrc == old
+
+
+def test_rtp_payload_skips_csrcs_and_the_header_extension():
+    """What the phone gets must start at the NAL: a panel packet with CSRCs or
+    an extension, forwarded whole, would be read as a broken NAL."""
+    nal = b"\x65\xaa\xbb"
+    assert video.rtp_payload(panel(1, 0, nal)) == nal
+    csrc = bytes([0x82, 96]) + struct.pack("!HII", 1, 0, 1) + b"\x00" * 8 + nal
+    assert video.rtp_payload(csrc) == nal
+    ext = (bytes([0x90, 96]) + struct.pack("!HII", 1, 0, 1)
+           + struct.pack("!HH", 0xBEDE, 1) + b"\x10\x00\x00\x00" + nal)
+    assert video.rtp_payload(ext) == nal
+
+
+def test_a_panel_packet_with_an_extension_reaches_the_phone_as_plain_h264(rig):
+    dv, received, run, *_ = rig
+    ext = (bytes([0x90, 96]) + struct.pack("!HII", 500, 1000, 0x11111111)
+           + struct.pack("!HH", 0xBEDE, 1) + b"\x10\x00\x00\x00" + P1)
+    run(dv.begin, [], [])
+    run(dv.on_live, ext)
+    run(dv.on_live, b"\x80\x60\x00")                     # too short: ignored
+    rtp, _ = received()
+    assert len(rtp) == 1 and rtp[0][0] == 0x80 and rtp[0][12:] == P1
+    assert dv.stats["octets"] == len(P1)
+
+
+def test_a_first_packet_callback_that_raises_does_not_stop_the_video(rig, caplog):
+    dv, received, run, *_ = rig
+
+    def broken():
+        raise RuntimeError("timeline")
+
+    dv.on_first_packet = broken
+    run(dv.begin, BACKLOG, [])
+    rtp, _ = received()
+    assert len(rtp) == 6
+    assert "first-packet callback failed" in caplog.text
+
+
+def test_only_the_last_sent_packets_are_kept_for_nacks(rig, monkeypatch):
+    dv, received, run, phone, ours, loop = rig
+    monkeypatch.setattr(video, "SENT_KEEP", 4)
+    run(dv.begin, BACKLOG, [])
+    first, _ = received()
+    assert len(dv._sent) == 4 and min(dv._sent) == seq(first[2])
+    phone.sendto(dv.phone_rtcp.protect(struct.pack(
+        "!BBHIIHH", 0x81, 205, 3, 0x5555, SSRC, seq(first[0]), 0)), ours)
+    again, _ = received()
+    assert again == [] and dv.stats["nack_never_had"] == 1
+
+
+def test_the_bye_is_srtcp_the_phone_can_read(rig):
+    dv, received, run, *_ = rig
+    run(dv.send_bye)
+    _, rtcp = received()
+    assert rtcp == [struct.pack("!BBHI", 0x81, 203, 1, SSRC)]
+
+
+class TestTheRtcpWeRead:
+    def send(self, rig, *packets):
+        dv, received, run, phone, ours, loop = rig
+        phone.sendto(dv.phone_rtcp.protect(b"".join(packets)), ours)
+        loop.run_until_complete(asyncio.sleep(0.05))
+        return dv
+
+    @staticmethod
+    def block(ssrc_, lost, jitter):
+        return struct.pack("!IB", ssrc_, 0) + lost.to_bytes(3, "big") + struct.pack("!IIII", 0, jitter, 0, 0)
+
+    def test_a_compound_packet_is_read_to_the_end(self, rig):
+        """iOS sends RR + SDES (+ a feedback) in one compound packet: each counts."""
+        rr = struct.pack("!BBHI", 0x81, 201, 7, 0x5555) + self.block(SSRC, 3, 90)
+        sdes = struct.pack("!BBHI", 0x81, 202, 2, 0x5555) + b"\x00" * 4
+        fir = struct.pack("!BBHII", 0x84, 206, 4, 0x5555, 0) + struct.pack("!II", SSRC, 0)
+        tmmbr = struct.pack("!BBHII", 0x83, 205, 4, 0x5555, 0) + struct.pack("!II", SSRC, 0)
+        dv = self.send(rig, rr, sdes, fir, tmmbr)
+        assert dv.stats["rtcp_in"] == {"RR": 1, "SDES": 1, "FIR": 1, "TMMBR": 1}
+        assert dv.stats["keyframe_requests"] == 1 and dv.stats["rr_cumulative_lost"] == 3
+
+    def test_only_the_block_about_our_stream_is_read(self, rig):
+        """An RR with a block for another stream first (the phone's audio)."""
+        rr = (struct.pack("!BBHI", 0x82, 201, 13, 0x5555)
+              + self.block(0x9999, 50, 9000) + self.block(SSRC, 4, 180))
+        dv = self.send(rig, rr)
+        assert dv.stats["rr_cumulative_lost"] == 4 and dv.stats["rr_jitter_max"] == 180
+
+    def test_the_block_of_a_sender_report_is_after_its_sender_info(self, rig):
+        sr = (struct.pack("!BBHI", 0x81, 200, 12, 0x5555) + b"\x00" * 20
+              + self.block(SSRC, 6, 270))
+        dv = self.send(rig, sr)
+        assert dv.stats["rtcp_in"] == {"SR": 1} and dv.stats["rr_cumulative_lost"] == 6
+
+    def test_a_report_shorter_than_its_count_stops_there(self, rig):
+        rr = struct.pack("!BBHI", 0x82, 201, 7, 0x5555) + self.block(SSRC, 2, 45)
+        dv = self.send(rig, rr)                       # says two blocks, carries one
+        assert dv.stats["rr_cumulative_lost"] == 2
+
+    def test_rtcp_from_another_host_rtp_or_a_bad_key_is_ignored(self, rig):
+        dv, received, run, phone, ours, loop = rig
+        pli = struct.pack("!BBHII", 0x81, 206, 2, 0x5555, SSRC)
+        other = srtp.SRTCPContext(base64.b64encode(bytes(30)).decode())
+        phone.sendto(other.protect(pli), ours)               # wrong key
+        phone.sendto(panel(1, 0, P1), ours)                  # RTP, not RTCP
+        dv._from_phone(dv.phone_rtcp.protect(pli), ("192.0.2.9", 5000))   # another host
+        loop.run_until_complete(asyncio.sleep(0.05))
+        assert dv.stats["keyframe_requests"] == 0 and dv.stats["rtcp_in"] == {}
+
+
+def test_a_late_packet_with_no_gap_open_is_counted_as_late_only(rig):
+    dv, received, run, *_ = rig
+    run(dv.begin, BACKLOG, [])                   # last from the panel: 105
+    run(dv.on_live, panel(104, 15000, P1, marker=True))   # a duplicate of the group
+    assert dv.stats["upstream_late"] == 1 and dv.stats["upstream_missing"] == 0
+
+
+def test_a_new_stream_before_any_packet_went_out_starts_at_our_base(rig):
+    dv, received, run, *_ = rig
+    dv._panel_ssrc = 0x11111111                  # known, but nothing sent yet
+    run(dv.on_live, panel(40, 7000, P1, marker=True, ssrc=0x22222222))
+    rtp, _ = received()
+    assert len(rtp) == 1 and ts(rtp[0]) == dv._ts_base

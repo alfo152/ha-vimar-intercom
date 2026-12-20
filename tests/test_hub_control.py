@@ -259,6 +259,48 @@ def test_a_door_retry_that_fails_again_reports_the_second_failure(hub, monkeypat
     assert (hub.stats["last_door_result"], hub.stats["last_door_code"]) == (hub_mod.DOOR_ERROR, 503)
 
 
+@pytest.mark.parametrize("register, result", [
+    ("refused", hub_mod.DOOR_NOT_REGISTERED),
+    ("raises", hub_mod.DOOR_SEND_FAILED),
+])
+def test_a_door_retry_without_a_registration_is_not_sent(hub, monkeypatch, register, result):
+    """The first command failed and may be retried, but the re-registration
+    failed (or raised): no second copy goes out on a dead connection."""
+    sent = []
+
+    async def send_message(uri, body, extra_headers=None, timeout=15):
+        sent.append(uri)
+        return False, "500 Server Error", 500
+
+    async def do_register():
+        if register == "raises":
+            raise ConnectionResetError("relay closed")
+        return False
+
+    monkeypatch.setattr(sip, "send_message", send_message)
+    monkeypatch.setattr(sip, "do_register", do_register)
+    assert asyncio.run(hub.async_door(target="55001")) == (False, result, None)
+    assert len(sent) == 1 and hub.stats["door_count"] == 0
+
+
+def test_on_local_udp_an_unanswered_door_command_is_a_timeout(hub, monkeypatch):
+    """No relay on UDP: no answer means the door did not hear it, retried once."""
+    sent = []
+
+    async def send_message(uri, body, extra_headers=None, timeout=15):
+        sent.append(uri)
+        return False, "Timeout", None
+
+    async def do_register():
+        return True
+
+    monkeypatch.setattr(R, "USE_LOCAL_UDP", True)
+    monkeypatch.setattr(sip, "send_message", send_message)
+    monkeypatch.setattr(sip, "do_register", do_register)
+    assert asyncio.run(hub.async_door(target="55001")) == (False, hub_mod.DOOR_TIMEOUT, None)
+    assert len(sent) == 2
+
+
 @pytest.mark.parametrize("first", [("Non registrato", 0), ("Errore: 503", 503)])
 def test_a_door_command_that_never_got_through_is_retried_over_the_cloud(hub, monkeypatch, first):
     answers = iter([(False, *first), (True, "OK (200)", 200)])

@@ -132,5 +132,8 @@ def recent_rings(folder: str, limit: int) -> list[dict]:
             if not path:
                 r[k] = None
             elif k == "photo":
-                r["photo_v"] = int(os.path.getmtime(path) * 1000)
+                try:
+                    r["photo_v"] = int(os.path.getmtime(path) * 1000)
+                except OSError:  # removed meanwhile (cleanup in another thread)
+                    r[k] = None
     return rings

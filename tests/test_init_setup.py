@@ -632,6 +632,87 @@ def test_an_options_change_for_an_unloaded_entry_reloads(init):
     assert reloads == ["e1"]
 
 
+# ─── the HomeKit doorbell in setup, unload and removal ──────────────────────
+
+def _homekit(init, monkeypatch, *, setup=None):
+    """HomeKit turned on, its setup replaced."""
+    import importlib
+    hk_mod = importlib.import_module("custom_components.vimar_intercom.homekit_accessory")
+    calls = []
+
+    async def fake_setup(hass, entry, hub):
+        calls.append(("setup", entry.entry_id))
+        if setup:
+            raise setup
+
+        async def stop():
+            calls.append(("stop",))
+        return stop
+
+    monkeypatch.setattr(hk_mod, "async_setup_homekit", fake_setup)
+    entry = _entry()
+    entry.options = {init.CONF_HOMEKIT_ACCESSORY: True}
+    return entry, calls
+
+
+def test_homekit_is_started_only_when_turned_on(init, tmp_path, monkeypatch):
+    entry, calls = _homekit(init, monkeypatch)
+    _setup(init, _hass(tmp_path), FakeEntry(data=entry.data))
+    assert calls == [], "off by default"
+    hass = _hass(tmp_path)
+    _setup(init, hass, entry)
+    assert calls == [("setup", "e1")]
+    assert callable(hass.data[init.DOMAIN]["e1"]["homekit_stop"])
+
+
+def test_a_homekit_that_fails_leaves_the_rest_of_the_integration_up(init, tmp_path, monkeypatch,
+                                                                       caplog):
+    entry, calls = _homekit(init, monkeypatch, setup=RuntimeError("port busy"))
+    hass = _hass(tmp_path)
+    _setup(init, hass, entry)                     # returns True
+    assert hass.forwarded == [init.PLATFORMS]
+    assert "homekit_stop" not in hass.data[init.DOMAIN]["e1"]
+    assert entry.listeners == [init._async_update_listener]
+    assert "HomeKit video doorbell not started" in caplog.text
+
+
+def test_unloading_stops_homekit_first_and_survives_its_failure(init, tmp_path, monkeypatch, caplog):
+    entry, calls = _homekit(init, monkeypatch)
+    hass = _hass(tmp_path)
+    hub = _setup(init, hass, entry)
+    monkeypatch.setattr(init.av_passive, "stop", lambda: asyncio.sleep(0))
+    assert asyncio.run(init.async_unload_entry(hass, entry)) is True
+    assert calls[-1] == ("stop",) and hub.stopped
+
+    entry, calls = _homekit(init, monkeypatch)
+    hass = _hass(tmp_path)
+    hub = _setup(init, hass, entry)
+
+    async def broken():
+        raise OSError("port busy")
+    hass.data[init.DOMAIN]["e1"]["homekit_stop"] = broken
+    assert asyncio.run(init.async_unload_entry(hass, entry)) is True
+    assert hub.stopped, "the hub is stopped anyway"
+    assert "Stopping the HomeKit video doorbell" in caplog.text
+
+
+def test_removing_the_entry_removes_its_homekit_files_and_survives_a_failure(init, tmp_path,
+                                                                              monkeypatch, caplog):
+    import importlib
+    hkf = importlib.import_module("custom_components.vimar_intercom.homekit_files")
+    removed = []
+    monkeypatch.setattr(hkf, "remove_homekit_files", lambda hass, entry_id: removed.append(entry_id))
+    hass = _hass(tmp_path)
+    asyncio.run(init.async_remove_entry(hass, FakeEntry()))
+    assert removed == ["e1"]
+
+    def broken(hass, entry_id):
+        raise PermissionError("read-only")
+    monkeypatch.setattr(hkf, "remove_homekit_files", broken)
+    asyncio.run(init.async_remove_entry(hass, FakeEntry()))      # does not raise
+    assert "Removing the HomeKit pairing files" in caplog.text
+
+
 # ─── services ──────────────────────────────────────────────────────────────
 
 def _call(**data):
