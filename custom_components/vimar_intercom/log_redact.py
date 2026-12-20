@@ -24,6 +24,8 @@ Cosa viene oscurato:
 * le stesse chiavi tra virgolette, cioè JSON (`"token": "…"`, come in
   `action=status`) e repr di un dict (`'token': '…'`);
 * un header Authorization finito dentro una riga sola (messaggio loggato con %r).
+* the same fields in JSON held as a string inside another JSON (`\\"token\\": \\"…\\"`), and
+  a quoted value whose quote is never closed, up to the end of its line.
 * SRTP keys: `inline:<key>` in an SDP line, any dict/JSON value under a key
   named `key` or `*_key`, and a 40-character base64 blob after `key:`/`key=`.
 
@@ -88,11 +90,30 @@ _SECRET_KEYS = ("pwd", "passwd", "password", "secret", "ha1", "token", "auth", "
 # found opens the next field (`"abc\" token="x"`: a `:` or `=` before it, or a word
 # after it), or that field's secret would be left in clear.
 _NOT_OPENING = r"(?<![:=])(?<![:=]\s)"
-_DQ = rf"\"(?:[^\"\\]|\\.)*{_NOT_OPENING}\"(?!\w)|\"[^\"]*\""
-_SQ = rf"'(?:[^'\\]|\\.)*{_NOT_OPENING}'(?!\w)|'[^']*'"
+# A quote never closed (a line cut in the middle of a value): up to the end of the line.
+_DQ_OPEN = r"(?:[^\"\\\r\n]|\\[^\r\n])*\\?(?=[\r\n]|\Z)"
+_SQ_OPEN = r"(?:[^'\\\r\n]|\\[^\r\n])*\\?(?=[\r\n]|\Z)"
+_DQ = rf"\"(?:[^\"\\]|\\.)*{_NOT_OPENING}\"(?!\w)|\"{_DQ_OPEN}|\"[^\"]*\""
+_SQ = rf"'(?:[^'\\]|\\.)*{_NOT_OPENING}'(?!\w)|'{_SQ_OPEN}|'[^']*'"
+_KEY_NAMES = "|".join(re.escape(k) for k in _SECRET_KEYS)
 _ASSIGN = re.compile(
-    r"(?i)(?<![A-Za-z0-9])((?:" + "|".join(re.escape(k) for k in _SECRET_KEYS) + r")[\"']?)(\s*[:=]\s*)"
-    rf"({_DQ}|{_SQ}|[^\"'\s,;&}}]+)"
+    rf"(?i)(?<![A-Za-z0-9])((?:{_KEY_NAMES})(?:\\*[\"'])?)(\s*[:=]\s*)"
+    rf"({_DQ}|{_SQ}|(?!\\+[\"'])[^\"'\s,;&}}]+)"
+)
+
+# JSON held as a string inside another JSON, at any depth: `\"token\": \"…\"`, one more
+# run of backslashes per level. The value ends at the same run and quote that opened it;
+# a longer run is a quote of the value's own. Not found, the rest of the line is hidden.
+_ESC_VALUE = r"(?:(?!(?<!\\)\2)[^\r\n])*"
+_ESC_ASSIGN = re.compile(
+    rf"(?i)((?:(?<![A-Za-z0-9])(?:{_KEY_NAMES})|(?<=\\[\"'])(?:[\w-]*[_-])?key)"
+    rf"(?:\\+[\"'])?\s*[:=]\s*(\\+[\"'])){_ESC_VALUE}"
+)
+_ESC_PARAM_VALUE = re.compile(
+    r"(?i)(PARAM(\\+\")\s*:\s*\2(?:token|pwd|password)\2\s*,\s*\2VALUE\2\s*:\s*\2)" + _ESC_VALUE
+)
+_ESC_VALUE_PARAM = re.compile(
+    rf"(?i)(VALUE(\\+\")\s*:\s*\2){_ESC_VALUE}(?=\2\s*,\s*\2PARAM\2\s*:\s*\2(?:token|pwd|password)\2)"
 )
 
 
@@ -116,7 +137,7 @@ _AUTH_INLINE = re.compile(
 )
 
 # Digest sparso in una riga che non è un header completo.
-_DIGEST_FIELD = re.compile(r"(?i)\b(response|cnonce)(\s*=\s*)(\"?)([0-9a-fA-F]{8,})\3")
+_DIGEST_FIELD = re.compile(r"(?i)\b(response|cnonce)(\s*=\s*)(\\*\"?)([0-9a-fA-F]{8,})\3")
 
 # SRTP master key in an SDP line: `a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:<base64>`.
 # Whoever reads a log with that key can decrypt the call's audio and video.
@@ -126,7 +147,8 @@ _SRTP_INLINE = re.compile(r"(?i)(inline:)([A-Za-z0-9+/=]+)")
 # (`{'suite': ..., 'key': '...'}`, `"srtp_key": "..."`): whatever the value.
 _DICT_KEY = re.compile(
     r"(?i)(([\"'])(?:[\w-]*[_-])?key\2\s*:\s*)([\"'])"
-    rf"((?:\\.|(?!\3)[^\\\n])*{_NOT_OPENING}(?=\3(?!\w))|.*?)\3"
+    rf"(?:(?:\\.|(?!\3)[^\\\n])*{_NOT_OPENING}\3(?!\w)"
+    r"|(?:\\[^\r\n]|(?!\3)[^\\\r\n])*\\?(?=[\r\n]|\Z)|.*?\3)"
 )
 
 # A bare base64 blob of SRTP-key length (30 bytes = 40 characters) after
@@ -136,7 +158,7 @@ _KEY_B64 = re.compile(r"(?i)(\bkey[\"']?\s*[:=]\s*[\"']?)([A-Za-z0-9+/]{40}[A-Za
 # GET_INIT_STATUS_REPLY: {"PARAM":"token","VALUE":"..."}
 _PARAM_VALUE = re.compile(
     r"(?i)(\"PARAM\"\s*:\s*\"(?:token|pwd|password)\"\s*,\s*\"VALUE\"\s*:\s*\")"
-    rf"((?:[^\"\\]|\\.)*{_NOT_OPENING}(?=\"(?!\w))|[^\"]*)(\")"
+    rf"(?:(?:[^\"\\]|\\.)*{_NOT_OPENING}\"(?!\w)|{_DQ_OPEN}|[^\"]*\")"
 )
 
 # Stessa forma con l'ordine invertito, come la manda davvero il Tab 40507:
@@ -155,12 +177,17 @@ def redact(text: str) -> str:
     if not text:
         return text
     try:
-        out = _ASSIGN.sub(_mask_assign, text)
+        # PARAM/VALUE before the assignments: a value holding `pwd='` would make it hide the rest of the line,
+        # with the PARAM that tells what the value is.
+        out = _ESC_PARAM_VALUE.sub(lambda m: f"{m.group(1)}{MASK}", text)
+        out = _ESC_VALUE_PARAM.sub(lambda m: f"{m.group(1)}{MASK}", out)
+        out = _PARAM_VALUE.sub(lambda m: f'{m.group(1)}{MASK}"', out)
+        out = _VALUE_PARAM.sub(lambda m: f"{m.group(1)}{MASK}{m.group(3)}", out)
+        out = _ESC_ASSIGN.sub(lambda m: f"{m.group(1)}{MASK}", out)
+        out = _ASSIGN.sub(_mask_assign, out)
         out = _AUTH_HEADER.sub(lambda m: f"{m.group(1)}{MASK}", out)
         out = _AUTH_INLINE.sub(lambda m: f"{m.group(1)}{MASK}", out)
         out = _DIGEST_FIELD.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{MASK}{m.group(3)}", out)
-        out = _PARAM_VALUE.sub(lambda m: f"{m.group(1)}{MASK}{m.group(3)}", out)
-        out = _VALUE_PARAM.sub(lambda m: f"{m.group(1)}{MASK}{m.group(3)}", out)
         out = _SRTP_INLINE.sub(lambda m: f"{m.group(1)}{MASK}", out)
         out = _DICT_KEY.sub(lambda m: f"{m.group(1)}{m.group(3)}{MASK}{m.group(3)}", out)
         out = _KEY_B64.sub(lambda m: f"{m.group(1)}{MASK}", out)
