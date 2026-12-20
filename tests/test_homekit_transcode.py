@@ -292,9 +292,9 @@ def test_an_ffmpeg_that_never_listens_is_not_started(monkeypatch):
 
     proc = Silent()
     started, _sdp, _ = _start(monkeypatch, None, None, bound=lambda _port: False, proc=proc)
-    # It waited BIND_TIMEOUT, still running but deaf: started anyway, the
-    # group goes out and the first keyframe may be lost, but the view goes on.
-    assert started is True
+    # Waited BIND_TIMEOUT and still never bound the input UDP port: stop the
+    # deaf ffmpeg and report failure so HomeKit can fall back to DirectVideo.
+    assert started is False
 
 
 def _pictures(stream: bytes, chunk: int = 5000):

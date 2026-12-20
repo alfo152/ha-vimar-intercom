@@ -2015,8 +2015,8 @@ def test_a_view_closed_while_the_re_encoder_waits_for_its_keyframe(transcoding, 
     monkeypatch.setattr(hk, "KEYFRAME_WAIT", 60)
 
     class NoKeyframeYet(FakeTranscoder):
-        def __init__(self, *args):
-            super().__init__(*args)
+        def __init__(self, *args, **kw):
+            super().__init__(*args, **kw)
             self.gop = type("G", (), {"has_keyframe": False, "packets": []})()
             self.outputs = []
 

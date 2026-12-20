@@ -873,6 +873,8 @@ class TestEndOfTheStream:
         enc.sendto(rtp(1, 0, ssrc=0xCAFE), ("127.0.0.1", bridge.encoder_port))
         pump()
         phone.recvfrom(2048)                           # the audio packet
+        sr_plain = srtp.SRTCPContext(KEY).unprotect(phone.recvfrom(2048)[0])
+        assert sr_plain[1] == 200                      # immediate audio RTCP SR
         bridge.send_bye()
         pump()
         plain = srtp.SRTCPContext(KEY).unprotect(phone.recvfrom(2048)[0])
