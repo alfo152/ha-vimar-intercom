@@ -82,19 +82,23 @@ _SECRET_KEYS = ("pwd", "passwd", "password", "secret", "ha1", "token", "auth", "
 # cifra: `sip_password`, `pn_token`, `"password"` sono coperti, `mypassword` no.
 # Il valore tra virgolette arriva fino alla virgoletta di chiusura, spazi
 # compresi (`password="my secret"`); senza virgolette, fino al primo separatore.
+# A quoted value runs past an escaped quote (`\"` in JSON, `\'` in a repr): stopping
+# there left the rest of the secret in clear. With no closing quote after the escape
+# (`"abc\"` written as is), the plain form still matches. So it does when the quote
+# found opens the next field (`"abc\" token="x"`: a `:` or `=` before it, or a word
+# after it), or that field's secret would be left in clear.
+_NOT_OPENING = r"(?<![:=])(?<![:=]\s)"
+_DQ = rf"\"(?:[^\"\\]|\\.)*{_NOT_OPENING}\"(?!\w)|\"[^\"]*\""
+_SQ = rf"'(?:[^'\\]|\\.)*{_NOT_OPENING}'(?!\w)|'[^']*'"
 _ASSIGN = re.compile(
     r"(?i)(?<![A-Za-z0-9])((?:" + "|".join(re.escape(k) for k in _SECRET_KEYS) + r")[\"']?)(\s*[:=]\s*)"
-    r"(?:\"([^\"]*)\"|'([^']*)'|([^\"'\s,;&}]+))"
+    rf"({_DQ}|{_SQ}|[^\"'\s,;&}}]+)"
 )
 
 
 def _mask_assign(m: re.Match) -> str:
-    if m.group(3) is not None:
-        val = f'"{MASK}"'
-    elif m.group(4) is not None:
-        val = f"'{MASK}'"
-    else:
-        val = MASK
+    quote = m.group(3)[0]
+    val = f"{quote}{MASK}{quote}" if quote in "\"'" else MASK
     return f"{m.group(1)}{m.group(2)}{val}"
 
 
@@ -120,7 +124,10 @@ _SRTP_INLINE = re.compile(r"(?i)(inline:)([A-Za-z0-9+/=]+)")
 
 # A dict or JSON value under a key named `key` or ending in `_key`/`-key`
 # (`{'suite': ..., 'key': '...'}`, `"srtp_key": "..."`): whatever the value.
-_DICT_KEY = re.compile(r"(?i)(([\"'])(?:[\w-]*[_-])?key\2\s*:\s*)([\"'])(.*?)\3")
+_DICT_KEY = re.compile(
+    r"(?i)(([\"'])(?:[\w-]*[_-])?key\2\s*:\s*)([\"'])"
+    rf"((?:\\.|(?!\3)[^\\\n])*{_NOT_OPENING}(?=\3(?!\w))|.*?)\3"
+)
 
 # A bare base64 blob of SRTP-key length (30 bytes = 40 characters) after
 # `key:` or `key=`, quoted or not.
@@ -128,13 +135,14 @@ _KEY_B64 = re.compile(r"(?i)(\bkey[\"']?\s*[:=]\s*[\"']?)([A-Za-z0-9+/]{40}[A-Za
 
 # GET_INIT_STATUS_REPLY: {"PARAM":"token","VALUE":"..."}
 _PARAM_VALUE = re.compile(
-    r"(?i)(\"PARAM\"\s*:\s*\"(?:token|pwd|password)\"\s*,\s*\"VALUE\"\s*:\s*\")([^\"]*)(\")"
+    r"(?i)(\"PARAM\"\s*:\s*\"(?:token|pwd|password)\"\s*,\s*\"VALUE\"\s*:\s*\")"
+    rf"((?:[^\"\\]|\\.)*{_NOT_OPENING}(?=\"(?!\w))|[^\"]*)(\")"
 )
 
 # Stessa forma con l'ordine invertito, come la manda davvero il Tab 40507:
 # {"VALUE": "...", "PARAM": "token"}
 _VALUE_PARAM = re.compile(
-    r"(?i)(\"VALUE\"\s*:\s*\")([^\"]*)(\"\s*,\s*\"PARAM\"\s*:\s*\"(?:token|pwd|password)\")"
+    r"(?i)(\"VALUE\"\s*:\s*\")((?:[^\"\\]|\\.)*|[^\"]*)(\"\s*,\s*\"PARAM\"\s*:\s*\"(?:token|pwd|password)\")"
 )
 
 
@@ -292,7 +300,8 @@ def _mask_header(m: re.Match) -> str:
 # A name or caller id in a plant message: `"NAME": "…"`, `'name': '…'`, `"SIP_ID": 7798765`,
 # and the extension of a place in GET_NICKS_REPLY (`"EXT": "…"`), where the phones appear.
 _NAME_FIELD = re.compile(
-    r"(?i)([\"'])(name|nick|nickname|myname|sip_id|ext)\1(\s*:\s*)(?:([\"'])(.*?)\4|(\d+))"
+    r"(?i)([\"'])(name|nick|nickname|myname|sip_id|ext)\1(\s*:\s*)"
+    rf"(?:([\"'])((?:\\.|(?!\4)[^\\\n])*{_NOT_OPENING}(?=\4(?!\w))|.*?)\4|(\d+))"  # like _DICT_KEY
 )
 
 
@@ -306,7 +315,17 @@ def _mask_field(m: re.Match) -> str:
 
 
 # The display name of a SIP address: `From: "Anna" <sip:…>`.
-_DISPLAY_NAME = re.compile(r"\"([^\"\r\n]+)\"(?=\s*<sips?:)")
+# A quoted string may hold escaped quotes (RFC 3261 quoted-pair): `"Anna \"R\"" <sip:…>`.
+# It starts only at a quote with no backslash before it: from an escaped one, a run of
+# `\"` was read again from every quote in it (quadratic, seconds on one datagram, #46).
+_DISPLAY_NAME = re.compile(r"(?<!\\)\"((?:[^\"\\\r\n]|\\.)+|[^\"\r\n]+)\"(?=\s*<sips?:)")
+# A name that does open at an escaped quote (a SIP message quoted inside JSON:
+# `\"Anna\" <sip:…>`), read up to the next quote only, which is linear.
+_DISPLAY_NAME_ESCAPED = re.compile(r"(?<=\\)\"([^\"\r\n]+)\"(?=\s*<sips?:)")
+
+
+def _mask_display(m: re.Match) -> str:
+    return m.group(0) if m.group(1) == MY_NAME else f'"{_tag("name", m.group(1))}"'
 
 
 # The apartment's GID: in the status answer (`{"PARAM":"GID","VALUE":"731"}`, both
@@ -343,8 +362,8 @@ def redact_plant(text: str) -> str:
         # The shapes first: a registered value they tag gets the same tag as below.
         out = _IDENTITY_HEADER.sub(_mask_header, text)
         out = _NAME_FIELD.sub(_mask_field, out)
-        out = _DISPLAY_NAME.sub(lambda m: m.group(0) if m.group(1) == MY_NAME
-                                else f'"{_tag("name", m.group(1))}"', out)
+        out = _DISPLAY_NAME.sub(_mask_display, out)
+        out = _DISPLAY_NAME_ESCAPED.sub(_mask_display, out)
         out = _URN_UUID.sub(lambda m: f"{m.group(1)}{_tag('uuid', m.group(2))}", out)
         out = _GID_PARAM.sub(lambda m: f"{m.group(1)}{_gid(m.group(2))}", out)
         out = _GID_VALUE.sub(lambda m: f"{m.group(1)}{_gid(m.group(2))}{m.group(3)}", out)

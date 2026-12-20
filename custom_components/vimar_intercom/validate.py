@@ -62,6 +62,26 @@ def safe_filename(raw: str | None) -> str | None:
     return name if _FILENAME.match(name) else None
 
 
+_IPV6_UNIQUE_LOCAL = ipaddress.ip_network("fc00::/7")
+
+
+def is_local_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """True for an address of the LAN or of this host.
+
+    `is_private` means "not globally reachable" (the IANA registries), which for
+    IPv6 also covers 6to4 (2002::/16), Teredo (2001::/32) and local-use NAT64
+    (64:ff9b:1::/48): prefixes that carry a public IPv4 address inside and lead
+    to that host. IPv6 is local only as loopback, link-local, unique local, or
+    an IPv4-mapped address whose IPv4 is.
+    """
+    if ip.version == 6:
+        mapped = ip.ipv4_mapped
+        if mapped is None:
+            return bool(ip.is_loopback or ip.is_link_local or ip in _IPV6_UNIQUE_LOCAL)
+        ip = mapped
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+
+
 def is_private_host(raw: str | None) -> bool:
     """True solo per un indirizzo IP privato o di loopback, scritto per esteso.
 
@@ -96,7 +116,7 @@ def is_private_host(raw: str | None) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+    return is_local_ip(ip)
 
 
 def http_scheme(raw: str | None, default: str = "http") -> str:
