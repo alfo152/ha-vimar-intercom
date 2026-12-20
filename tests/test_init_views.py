@@ -351,6 +351,37 @@ def test_a_broadcast_drops_a_dead_client(views, monkeypatch):
     assert dead not in clients
 
 
+def test_a_stalled_broadcast_client_is_dropped_and_closed(views, monkeypatch):
+    """When VimarAudioWSView._broadcast drops a client on send timeout, it
+    closes the socket so the card's onclose handler triggers a reconnect."""
+    monkeypatch.setattr(views, "WS_CONTROL_SEND_TIMEOUT", 0.05)
+
+    class Stalled:
+        def __init__(self):
+            self.closed = False
+
+        async def send_str(self, s):
+            await asyncio.Event().wait()
+
+        async def close(self):
+            self.closed = True
+
+    class BrokenClose:
+        closed = False
+
+        async def send_str(self, s):
+            raise ConnectionResetError
+
+        async def close(self):
+            raise RuntimeError("broken")
+
+    stalled, broken = Stalled(), BrokenClose()
+    clients = {stalled, broken}
+    _talk(views, monkeypatch, ViewHub(), [{"action": "hangup"}], clients=clients)
+    assert stalled not in clients and broken not in clients
+    assert stalled.closed is True
+
+
 def test_switch_needs_a_target(views, monkeypatch):
     hub = ViewHub()
     assert _action(views, monkeypatch, hub, {"action": "switch"}) == [{"type": "error", "msg": "No target"}]

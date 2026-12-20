@@ -270,6 +270,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 queue.put_nowait(json.dumps({"type": "video_ts", "t": int(time.monotonic() * 1000)}))
             queue.put_nowait(data)
 
+    async def _close_dropped(ws):
+        close = getattr(ws, "close", None)
+        if close is None or getattr(ws, "closed", False):
+            return
+        try:
+            await asyncio.wait_for(close(), timeout=WS_CONTROL_SEND_TIMEOUT)
+        except Exception:  # noqa: BLE001 - best-effort close of stalled client
+            pass
+
     async def _broadcast(data: dict):
         targets = list(audio_ws_clients)
         if not targets:
@@ -284,7 +293,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 dead.add(ws)
 
         await asyncio.gather(*(_send_one(ws) for ws in targets))
-        audio_ws_clients.difference_update(dead)
+        if dead:
+            audio_ws_clients.difference_update(dead)
+            # Close dropped sockets too: a client timed out on send_str still
+            # holds an open socket, and the card only reconnects on `onclose`.
+            await asyncio.gather(*(_close_dropped(ws) for ws in dead))
 
     # Wire up audio broadcast to WebSocket clients
     media.ws_send_bytes = _ws_send_bytes

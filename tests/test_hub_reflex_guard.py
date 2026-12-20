@@ -156,8 +156,8 @@ def test_cloud_call_panel_checks_still_wanted(monkeypatch):
 
 def test_silenced_switch_hangup_clears_ring_answered_for_door_routing(monkeypatch):
     """Hanging up inside sip.silenced() (WS panel switch) suppresses call_ended
-    broadcast, so async_hangup/async_call must still clear _ring_answered and
-    not route a subsequent door command through OPEN_CURRENT."""
+    broadcast, so async_hangup must still clear _ring_answered and not route a
+    subsequent door command through OPEN_CURRENT."""
     h = hub_mod.VimarIntercomHub()
     monkeypatch.setattr(h, "_touch", lambda: None)
 
@@ -207,3 +207,31 @@ def test_auto_call_retry_does_not_fire_video_ended_prematurely(monkeypatch):
     asyncio.run(h._do_auto_call(gen=h._auto_gen))
     assert tries["n"] == 2
     assert ended == [], "_video_ended must not fire during intermediate fallback retry"
+
+
+def test_auto_call_drop_during_initial_keyframe_info_fires_video_ended(monkeypatch):
+    """If the panel hangs up (BYE) while sip.do_call() is still awaiting the
+    post-200 OK keyframe INFO, _on_sip_state_change sees _auto_attempting=True
+    and defers _video_ended(); once do_call() returns ok=True with no active
+    call left, _do_auto_call() must still fire _video_ended() so open views close."""
+    h = hub_mod.VimarIntercomHub()
+    monkeypatch.setattr(h, "_touch", lambda: None)
+    monkeypatch.setattr(hub_mod.R, "USE_LOCAL_UDP", False)
+    ended = []
+    h.register_video_end_callback(lambda: ended.append(1))
+
+    async def fake_do_call(target=None, **_kw):
+        # 200 OK connects the call...
+        monkeypatch.setattr(hub_mod.sip, "in_call", True, raising=False)
+        h._on_sip_state_change()
+        # ...then remote BYE drops it while awaiting the initial keyframe INFO.
+        monkeypatch.setattr(hub_mod.sip, "in_call", False, raising=False)
+        h._on_sip_state_change()
+        return True, "Connesso!"
+
+    monkeypatch.setattr(hub_mod.sip, "do_call", fake_do_call)
+    h._stream_viewers = 1
+    h._auto_called = True
+    asyncio.run(h._do_auto_call(gen=h._auto_gen))
+    assert ended == [1]
+    assert h._auto_called is False

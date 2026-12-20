@@ -207,12 +207,6 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
     è RTP in chiaro (caso di default su questo impianto).
     Also forwards RTP to a secondary port for AV ffmpeg."""
 
-    # Cap on a single FU-A reassembly buffer (a 720p/1080p IDR is ~30-120 KB;
-    # 512 KB prevents unbounded memory growth if a peer streams fragments
-    # without an END marker) and maximum assembly lifetime.
-    _FUA_MAX_BYTES = 512 * 1024
-    _FUA_MAX_AGE = 2.0
-
     def __init__(self):
         self.transport = None
         self.remote_addr = None

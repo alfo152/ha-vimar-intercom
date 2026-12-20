@@ -204,8 +204,12 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # True while _do_auto_call is actively running its retries / 404 panel
         # fallback so an intermediate INVITE failure (calling True -> False)
         # does not fire _video_ended() and tear down starting HomeKit views
-        # before the hub can place the retry/fallback INVITE.
+        # before the hub can place the retry/fallback INVITE. _auto_video_ended
+        # records if a call ended while _auto_attempting was True (e.g. remote
+        # BYE during the post-200 OK keyframe INFO) so _do_auto_call still
+        # notifies views once it returns with no active call.
         self._auto_attempting = False
+        self._auto_video_ended = False
         # True when a viewer (HomeKit) answered an incoming ring for viewers
         # and then closed while another viewer (e.g. /av) was still watching:
         # once the last viewer disconnects, stream_closed hangs up cleanly
@@ -583,7 +587,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         if self._was_busy and not busy:
             self._answered_for_viewers = False
             self._auto_ended_at = self._dialog_ended_at = time.monotonic()
-            if not getattr(self, "_auto_attempting", False):
+            if getattr(self, "_auto_attempting", False):
+                self._auto_video_ended = True
+            else:
                 self._video_ended()
         self._was_busy = busy
         if self._hanging_up and not busy and self._hangup_settle is None and not R.USE_LOCAL_UDP:
@@ -670,6 +676,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         if no newer auto-call has started meanwhile: it is that one's flag.
         """
         self._auto_attempting = True
+        self._auto_video_ended = False
         try:
             # Default di do_call: R.INTERCOM, cioè la targa video (camera_target).
             ok, msg = await self._call_panel(None, lambda: self._view_still_waits(gen),
@@ -687,6 +694,8 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             ok, msg = False, str(e)
         finally:
             self._auto_attempting = False
+            deferred_end = self._auto_video_ended
+            self._auto_video_ended = False
         current = gen is None or gen == self._auto_gen
         if (ok and current and self._stream_viewers == 0 and self._auto_called
                 and self._busy_now and not self._hanging_up
@@ -705,6 +714,12 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             self._auto_ended_at = time.monotonic()
             if not self._busy_now and not sip.ringing():
                 self._video_ended()
+        elif deferred_end and not self._busy_now and not sip.ringing():
+            # The call connected (200 OK) and then dropped (e.g. panel BYE
+            # while awaiting the initial keyframe INFO) before do_call returned.
+            if current:
+                self._auto_called = False
+            self._video_ended()
 
     async def _call_panel(self, target, still_wanted, **kw) -> tuple[bool, str]:
         """Call a video panel (None: R.INTERCOM). On local UDP: let the panel
@@ -1036,7 +1051,6 @@ class VimarIntercomHub(PlantMessages, RingMedia):
 
     async def async_call(self, target: str | None = None) -> tuple[bool, str]:
         self._auto_called = False
-        self._ring_answered = False
         self._explicit_gen += 1
         uri = sip_uri(target) if target else None
         if uri is None or uri == R.INTERCOM:

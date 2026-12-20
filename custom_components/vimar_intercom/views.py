@@ -23,6 +23,10 @@ from .hub import VimarIntercomHub
 
 _LOGGER = logging.getLogger(__name__)
 
+# Bound per-client JSON control sends (and closing dropped sockets) so a
+# half-open WebSocket cannot stall broadcasts to healthy clients.
+WS_CONTROL_SEND_TIMEOUT = 1.0
+
 # The request key HA's auth middleware sets on every request, True for a bearer token or
 # a signed path (homeassistant.helpers.http.KEY_AUTHENTICATED). Spelled out here because
 # the tests run without Home Assistant installed.
@@ -131,12 +135,25 @@ class VimarAudioWSView(HomeAssistantView):
 
         async def _send_one(ws):
             try:
-                await asyncio.wait_for(ws.send_str(text), timeout=1.0)
+                await asyncio.wait_for(ws.send_str(text), timeout=WS_CONTROL_SEND_TIMEOUT)
             except Exception:  # noqa: BLE001 - dead or stalled client is dropped
                 dead.add(ws)
 
+        async def _close_dropped(ws):
+            close = getattr(ws, "close", None)
+            if close is None or getattr(ws, "closed", False):
+                return
+            try:
+                await asyncio.wait_for(close(), timeout=WS_CONTROL_SEND_TIMEOUT)
+            except Exception:  # noqa: BLE001 - best-effort close of stalled client
+                pass
+
         await asyncio.gather(*(_send_one(ws) for ws in targets))
-        clients.difference_update(dead)
+        if dead:
+            clients.difference_update(dead)
+            # Close dropped sockets so the card sees `onclose` and reconnects
+            # instead of staying open and silently receiving nothing.
+            await asyncio.gather(*(_close_dropped(ws) for ws in dead))
 
     async def get(self, request: web.Request) -> web.WebSocketResponse:
         # Pings close a phone gone without a FIN (suspended, 5G dropped) in ~45 s, not

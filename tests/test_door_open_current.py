@@ -79,6 +79,24 @@ def test_on_during_an_answered_ring_the_current_entrance_is_opened(hub, monkeypa
     assert hub.sent == [CURRENT_DOOR]
 
 
+def test_rejected_outgoing_call_during_answered_ring_keeps_current_entrance(hub, monkeypatch):
+    """An async_call() refused as already in call must not clear _ring_answered,
+    or the next door command behind a gateway goes to the default door instead
+    of OPEN_CURRENT for the calling entrance."""
+    runtime.configure({**BASE, "door_open_current": True})
+    monkeypatch.setattr(sip, "in_call", True)
+    hub._ring_answered = True
+
+    async def busy(**_kw):
+        return False, "Già in chiamata"
+
+    monkeypatch.setattr(sip, "do_call", busy)
+    ok, _ = asyncio.run(hub.async_call())
+    assert ok is False and hub._ring_answered is True
+    asyncio.run(hub.async_door())
+    assert hub.sent == [CURRENT_DOOR]
+
+
 def test_our_own_outgoing_call_is_not_a_calling_entrance(hub, monkeypatch):
     """A view or a call to the indoor monitor: the gateway's current entrance may be
     another door, so the usual one."""
