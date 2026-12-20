@@ -503,3 +503,65 @@ def test_a_value_ending_in_a_backslash_does_not_uncover_the_next_secret(text):
     '{"NAME": "Anna\\", "NICK": "SECRET"}', '{"NAME":"Anna\\","SIP_ID":"SECRET"}'])
 def test_a_name_ending_in_a_backslash_does_not_uncover_the_next_name(text):
     assert "SECRET" not in lr.redact_plant(text)
+
+
+# ─── secrets in a JSON string inside another, and in a quote never closed ────
+
+def _nest(value, levels: int) -> str:
+    import json
+    for _ in range(levels):
+        value = json.dumps({"payload": json.dumps(value)})
+    return value
+
+
+@pytest.mark.parametrize("levels", [1, 2, 3])
+@pytest.mark.parametrize("value", [
+    {"token": "my SECRET", "n": 1}, {"password": 'a"b SECRET'}, {"pwd": "a\\b SECRET"},
+    {"srtp_key": "SECRET"}, {"key": "my SECRET"}, {"token": "abc\\", "pwd": "SECRET"},
+    [{"PARAM": "token", "VALUE": "my SECRET"}], [{"VALUE": 'a"b SECRET', "PARAM": "token"}],
+    'password="my SECRET" user=1',
+], ids=["json", "quote", "backslash", "srtp-key", "key", "two", "param-value", "value-param", "assign"])
+def test_a_secret_in_nested_json_is_hidden(value, levels):
+    """Each level of JSON adds backslashes before the quotes: the patterns expected
+    a bare quote, so the whole value came out in clear."""
+    line = _nest(value, levels)
+    assert "SECRET" in line
+    for text in (line, repr(line)):
+        out = lr.redact(text)
+        assert "SECRET" not in out and "***" in out
+
+
+@pytest.mark.parametrize("value", ["Zz9 pwd='x", "Zz9 pwd=\\"])
+def test_a_value_that_looks_like_an_open_assignment_is_hidden(value):
+    for levels in (0, 1):
+        assert "Zz9" not in lr.redact(_nest([{"VALUE": value, "PARAM": "token"}], levels))
+
+
+def test_a_number_and_a_digest_in_nested_json_are_hidden():
+    out = lr.redact(_nest({"pwd": 12345678, "h": 'response="abcdef0123456789"'}, 1))
+    assert "12345678" not in out and "abcdef0123456789" not in out
+
+
+def test_the_other_fields_of_nested_json_stay_readable():
+    assert lr.redact(r'{"p": "{\"token\": \"abc\", \"ver\": \"1.2\"}"}') == r'{"p": "{\"token\": \"***\", \"ver\": \"1.2\"}"}'
+    plain = r'{"p": "{\"keypad\": \"abc\", \"tokens\": \"5\"}"}'
+    assert lr.redact(plain) == plain
+
+
+@pytest.mark.parametrize("text", [
+    '{"token": "my SECRET', "{'token': 'my SECRET", '{"pwd": "a\\"b SECRET', "pwd='a\\'b SECRET\\",
+    '{\\"token\\": \\"my SECRET', '{"PARAM":"token","VALUE":"my SECRET', '{"PARAM":"token","VALUE":"a\\"b SECRET',
+    '{"key": "my SECRET', '{"key": "a\\"b SECRET',
+])
+def test_a_secret_whose_quote_is_never_closed_is_hidden(text):
+    """A line cut in the middle of a value. The next line stays."""
+    assert "SECRET" not in lr.redact(text)
+    out = lr.redact(text + "\r\nCSeq: 2 MESSAGE")
+    assert "SECRET" not in out and out.endswith("\r\nCSeq: 2 MESSAGE")
+
+
+@pytest.mark.parametrize("unit", ['token=\\"', 'token\\": \\"a', "token=\\'\\\\\"", '\\"a_', '\\"VALUE\\":\\"',
+                                  '\\"PARAM\\":\\"token\\",\\"VALUE\\":\\"', '"key":"\\"', '"PARAM":"token","VALUE":"\\"',
+                                  "\\", "pwd=\\", "pwd='\\\"", "response=\\\\"])
+def test_hostile_nested_text_stays_fast(unit):
+    assert _elapsed(unit * (60_000 // len(unit))) < 1.0  # quadratic would take tens of seconds
