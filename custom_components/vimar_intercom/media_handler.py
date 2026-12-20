@@ -1290,14 +1290,15 @@ def enable_tx():
     """Risposta a uno squillo con anteprima: da qui si manda anche la voce."""
     if audio_proto and audio_proto.remote_addr:
         audio_proto.tx_enabled = bool(getattr(audio_proto, "_tx_allowed", True))
-    if video_proto and video_proto.panel and video_proto.panel.endswith(":ring"):
+    panel = getattr(video_proto, "panel", None)
+    if isinstance(panel, str) and panel.endswith(":ring"):
         # Answering a ring (200 OK) makes panels like the 40517 honour b=AS:256
         # and switch mid-call from 720x576@25fps to 320x240@15fps. Redirect
         # subsequent SPS/PPS writes to the bare panel key (keeping _last_sps /
         # _last_pps intact until the new in-band SPS arrives) so the post-answer
         # 320x240 SPS never overwrites '<panel>:ring' and turns the next ring's
         # opening 720x576 IDR snapshot into a corrupt gray blob.
-        video_proto.panel = video_proto.panel[:-5]
+        video_proto.panel = panel[:-5]
 
 
 async def stop_media():
