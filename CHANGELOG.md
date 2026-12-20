@@ -6,6 +6,25 @@ Italian and are kept as they were written.
 
 ## [Unreleased]
 
+## [1.0.33] - 2026-12-20
+
+> **⚠ Before you update**
+>
+> - on a Home Assistant Core install in a Python venv, Home Assistant will install HAP-python, PyQRCode and base36 on the first start after the update, also with HomeKit off; check that it can reach PyPI. HA OS, Supervised and Container already include them ([#247](https://github.com/ha-vimar/ha-vimar-intercom/pull/247)).
+> - if go2rtc, Frigate or Scrypted read `/api/vimar_intercom/av?autocall=0…` without `&auth=<key>`, they will get 403 after the update. Copy the key from Settings → Vimar Intercom → Configure → `/av` stream key and append `&auth=<key>` to their URL (docs/EXTERNAL.md). Home Assistant's own camera and the card need nothing ([#248](https://github.com/ha-vimar/ha-vimar-intercom/pull/248)).
+
+### Bug fixes
+
+- The Scrypted / Echo Show camera feed no longer stays on "loading": the passive stream sends one slice per keyframe ([#246](https://github.com/ha-vimar/ha-vimar-intercom/pull/246))
+
+### Security
+
+- The /av stream now requires the /av key (or a logged-in Home Assistant user) on the passive URLs too (`autocall=0`, `mode=passive`, `idle=image`): before, anything on the local network could watch and listen to the entrance during rings and calls ([#248](https://github.com/ha-vimar/ha-vimar-intercom/pull/248))
+
+### Other changes
+
+- HomeKit's libraries (HAP-python, PyQRCode, base36) are now in the manifest and installed by Home Assistant with the integration, not when the HomeKit option is turned on ([#247](https://github.com/ha-vimar/ha-vimar-intercom/pull/247))
+
 ## [1.0.32] - 2026-12-03
 
 ### Bug fixes
