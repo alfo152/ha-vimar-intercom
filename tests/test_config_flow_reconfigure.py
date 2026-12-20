@@ -183,3 +183,29 @@ def test_a_qr_already_used_by_another_entry_is_refused_before_any_registration(c
     result = asyncio.run(flow.async_step_reconfigure({"qr_text": "QR"}))
     assert result == {"type": "abort", "reason": "already_configured"}
     assert flow.probes == [] and flow.updates == []
+
+
+def test_reconfigure_uses_effective_options_and_syncs_transport_fallback(cf, monkeypatch):
+    """Reconfigure must probe using merged entry.data + entry.options, and when
+    the working transport changes it must also update use_local_udp in options
+    so saved options do not revert the fallback on reload."""
+    flow, entry = _flow(cf, monkeypatch)
+    entry.options = {"camera_target": "55100", "local_proxy": "192.0.2.99",
+                     "local_udp_port": 5080, "use_local_udp": False}
+
+    async def probe(credentials, **kw):
+        flow.probes.append((credentials, kw))
+        # Cloud failed, fell back to local UDP.
+        return True, True, "cloud TLS not available; registered via local UDP"
+
+    monkeypatch.setattr(cf, "_probe_transport", probe)
+    asyncio.run(flow.async_step_reconfigure({"qr_text": "QR"}))
+    (_, probe_kw), = flow.probes
+    assert probe_kw["local_proxy"] == "192.0.2.99"
+    assert probe_kw["local_udp_port"] == 5080
+    assert probe_kw["prefer_local"] is False
+    (_, update), = flow.updates
+    assert update["reason"] == "reconfigure_transport_changed"
+    assert update["data_updates"]["use_local_udp"] is True
+    assert update["options"]["use_local_udp"] is True
+    assert update["options"]["camera_target"] == "55100"

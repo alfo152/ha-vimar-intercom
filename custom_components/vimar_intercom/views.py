@@ -121,15 +121,21 @@ class VimarAudioWSView(HomeAssistantView):
         return _entry_data(self._hass).get("audio_ws_clients", set())
 
     async def _broadcast(self, msg: dict) -> None:
-        """Manda un messaggio JSON a tutti i WS client attivi."""
-        text = json.dumps(msg)
+        """Manda un messaggio JSON a tutti i WS client attivi (con timeout per client)."""
         clients = self._ws_clients
+        targets = list(clients)
+        if not targets:
+            return
+        text = json.dumps(msg)
         dead = set()
-        for ws in list(clients):
+
+        async def _send_one(ws):
             try:
-                await ws.send_str(text)
-            except Exception:
+                await asyncio.wait_for(ws.send_str(text), timeout=1.0)
+            except Exception:  # noqa: BLE001 - dead or stalled client is dropped
                 dead.add(ws)
+
+        await asyncio.gather(*(_send_one(ws) for ws in targets))
         clients.difference_update(dead)
 
     async def get(self, request: web.Request) -> web.WebSocketResponse:

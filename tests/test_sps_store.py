@@ -42,7 +42,7 @@ def test_round_trip_per_targa_e_sprop_alla_prima_av(monkeypatch, tmp_path):
         vp._emit_nal(SPS)
         assert store.saves == 0, "salvato con il solo SPS"
         vp._emit_nal(PPS)
-        assert store.data == {"panels": {"55001": {"sps": b64(SPS), "pps": b64(PPS)}}} and store.saves == 1
+        assert store.data == {"panels": {"55001": {"sps": b64(SPS), "pps": b64(PPS)}}, "by_direction": True} and store.saves == 1
         vp._emit_nal(SPS)
         vp._emit_nal(PPS)
         assert store.saves == 1, "risalvati gli stessi"
@@ -308,4 +308,36 @@ def test_restore_sps_pps_delayed_save_survives_video_proto_unload(monkeypatch):
     assert len(saved_fn) == 1
     monkeypatch.setattr(media, "video_proto", None)
     data = saved_fn[0]()
-    assert data == {"panels": {"55001": {"sps": b64(SPS), "pps": b64(PPS)}}}
+    assert data == {"panels": {"55001": {"sps": b64(SPS), "pps": b64(PPS)}}, "by_direction": True}
+
+
+def test_legacy_store_without_direction_marker_does_not_poison_outgoing_view(monkeypatch):
+    """Upgrading from a pre-PR store (bare panel keys with no 'by_direction' flag)
+    where the last learned entry came from a 720x576 incoming ring must NOT seed
+    an outgoing 320x240 view's own_only=True SPS/PPS. It falls back to the generic
+    snapshot key ('') until each direction learns its own in-band parameters."""
+    sps_ring, pps_ring = SPS + b"\x77", PPS + b"\x88"
+    sps_view, pps_view = SPS + b"\x11", PPS + b"\x22"
+
+    async def s():
+        legacy = {"panels": {"55001": {"sps": b64(sps_ring), "pps": b64(pps_ring)}}}
+        store = FakeStore(legacy)
+        vp = media.RTPVideoProtocol()
+        monkeypatch.setattr(media, "video_proto", vp)
+        await media.restore_sps_pps(store)
+
+        vp.set_panel("55001", incoming=False)
+        assert vp.sps_pps(own_only=True) is None, "legacy bare key must not poison outgoing own_only"
+        assert vp.sps_pps(own_only=False) == (sps_ring, pps_ring), "snapshot fallback still works"
+
+        # Once the outgoing view learns its real 320x240 SPS/PPS, by_direction=True
+        # is persisted and subsequent reloads restore it directly.
+        vp._emit_nal(sps_view)
+        vp._emit_nal(pps_view)
+        assert store.data["by_direction"] is True
+        vp2 = media.RTPVideoProtocol()
+        monkeypatch.setattr(media, "video_proto", vp2)
+        await media.restore_sps_pps(FakeStore(store.data))
+        assert vp2.sps_pps_of("55001", incoming=False) == (sps_view, pps_view)
+
+    asyncio.run(s())

@@ -594,3 +594,61 @@ def test_ending_a_full_clip_queue_still_ends_the_clip():
     fg._clip_q = q
     fg._end_clip()
     assert q.get_nowait() is None and fg._clip_q is None
+
+
+def test_record_bounds_stalled_stdin_drain_and_caps_pcm_buffer(monkeypatch, tmp_path):
+    """A stalled /media pipe (drain() never returning) must exit at max_s,
+    remove the PCM tap, and cap pcm_buf so memory cannot grow unboundedly."""
+    clip = _Proc(on_wait=_writes_part)
+
+    async def stuck_drain():
+        await asyncio.Event().wait()
+
+    clip.stdin.drain = stuck_drain
+    remux = _Proc(on_wait=_writes_part)
+    _spawner(monkeypatch, clip, remux)
+    done = []
+
+    async def run():
+        q: asyncio.Queue = asyncio.Queue()
+        q.put_nowait(IDR)
+        task = asyncio.create_task(
+            fg._record(q, (SPS, PPS), str(tmp_path / "stalled.mp4"), 0.08, done.append)
+        )
+        # Wait until _record registers its PCM tap and starts receiving the IDR.
+        while not media.pcm_taps:
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.02)
+        # Push far more PCM than (max_s + 1.0) * 16000 bytes (~17280 B).
+        big_pcm = b"\x11\x22" * 40000
+        for t in list(media.pcm_taps):
+            t(big_pcm)
+        await asyncio.wait_for(task, timeout=1.0)
+
+    asyncio.run(run())
+    assert media.pcm_taps == [], "PCM tap must be unregistered after drain timeout"
+    assert done == [str(tmp_path / "stalled.mp4")]
+    assert remux.communicated is not None
+    assert len(remux.communicated) <= int((0.08 + 1.0) * fg._AR * 2)
+
+
+def test_cancelling_record_kills_ffmpeg_removes_tap_and_unlinks_part(monkeypatch, tmp_path):
+    """Cancelling _record mid-flight must kill ffmpeg, remove the PCM tap,
+    and remove the partial file."""
+    clip = _Proc()
+    _spawner(monkeypatch, clip)
+    path = tmp_path / "cancelled.mp4"
+
+    async def run():
+        q: asyncio.Queue = asyncio.Queue()
+        task = asyncio.create_task(fg._record(q, (SPS, PPS), str(path), 30.0, lambda p: None))
+        while not clip.args:
+            await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert clip.killed and clip.stdin.closed
+    assert media.pcm_taps == []
+    assert not (tmp_path / "cancelled.mp4.part").exists()

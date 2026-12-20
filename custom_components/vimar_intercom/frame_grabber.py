@@ -130,12 +130,15 @@ async def _record(q: asyncio.Queue, ps, path: str, max_s: float, on_done) -> Non
     # l'inizio del clip): a fine giro, se non è vuoto, ci si rimuxa sopra l'AAC. Un tap
     # fra tanti (media.pcm_taps): non sostituisce lo stream passivo continuo (av_passive)
     # se è già agganciato durante lo squillo.
+    # Cap buffered PCM to the clip's max duration (+1 s headroom, 8 kHz * 16-bit mono)
+    # so a stalled ffmpeg/storage pipe can never grow memory unboundedly.
+    max_pcm = int((max(max_s, 0.0) + 1.0) * _AR * 2)
     pcm_buf = bytearray()
     started = False
 
     def tap(pcm: bytes) -> None:
-        if started:
-            pcm_buf.extend(pcm)
+        if started and len(pcm_buf) < max_pcm:
+            pcm_buf.extend(pcm[:max_pcm - len(pcm_buf)])
 
     loop = asyncio.get_running_loop()
     try:
@@ -162,10 +165,14 @@ async def _record(q: asyncio.Queue, ps, path: str, max_s: float, on_done) -> Non
         return
     sps, pps = ps or (None, None)
     end = loop.time() + max_s
+    cancelled = False
     try:
         while True:
+            remaining = end - loop.time()
+            if remaining <= 0:
+                break  # tetto di durata
             try:
-                nal = await asyncio.wait_for(q.get(), max(0.0, end - loop.time()))
+                nal = await asyncio.wait_for(q.get(), remaining)
             except TimeoutError:
                 break  # tetto di durata
             if nal is None:
@@ -183,17 +190,37 @@ async def _record(q: asyncio.Queue, ps, path: str, max_s: float, on_done) -> Non
             elif t in (7, 8):
                 continue  # ripetuti prima di ogni IDR: nell'MP4 stanno una volta sola (avcC)
             proc.stdin.write(_SC + nal)
-            await proc.stdin.drain()
+            # Bound drain() by the same clip deadline so a stalled /media mount
+            # cannot hang ffmpeg stdin forever and leak the PCM tap.
+            try:
+                await asyncio.wait_for(proc.stdin.drain(), max(0.0, end - loop.time()))
+            except TimeoutError:
+                break
     except (BrokenPipeError, ConnectionResetError):
         pass
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     finally:
         media.remove_pcm_tap(tap)
+        if cancelled:
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+            with contextlib.suppress(OSError):
+                os.unlink(part)
     with contextlib.suppress(Exception):
         proc.stdin.close()  # EOF: ffmpeg scrive il moov ed esce
     try:
         rc = await asyncio.wait_for(proc.wait(), 15)
     except TimeoutError:
         proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
         rc = -1
     ok = started and rc == 0
     try:

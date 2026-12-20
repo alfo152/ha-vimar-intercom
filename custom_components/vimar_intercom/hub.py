@@ -183,6 +183,12 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         self._away_task: asyncio.Task | None = None
         # Registro squilli: aggiornamenti in ordine di richiesta (l'executor non lo garantisce).
         self._ring_log_lock = asyncio.Lock()
+        # Monotonic ring/media generations: _ring_gen advances on each new ring
+        # (guarding delayed ring photos and slow AAC clip remux callbacks), while
+        # _photo_gen also advances when a ring ends or an unrelated outgoing call
+        # begins so SNAPSHOT_DELAY never refines a ring photo from a later live view.
+        self._ring_gen = 0
+        self._photo_gen = 0
         self._auto_ended_at = -1e9  # monotonic: fine dell'ultima chiamata
         # When the last dialog on the line ended (local UDP: the panel needs a
         # few seconds before it answers the next INVITE, see LOCAL_UDP_SETTLE).
@@ -1379,33 +1385,40 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # (do_hangup broadcasts only after stop_media): stale for the card too,
         # which would close the view of the call that is up.
         stale_end = msg_type == "call_ended" and self._busy_now
-        if msg_type in ("ring", "ring_ended", "call_started", "call_ended", "registered", "error"):
-            # Don't broadcast "ring" to WS clients if we initiated the call
-            if msg_type == "ring" and self._busy_now:
-                pass  # Will be handled below (suppress + decline)
-            elif stale_end:
-                pass
-            elif self._ws_broadcast_fn:
-                try:
-                    payload = {
-                        "type": msg_type, "msg": msg,
-                        "registered": sip.registered, "in_call": sip.in_call,
-                    }
-                    # Include caller URI so clients can identify which panel is ringing
-                    if msg_type == "ring" and sip.pending_incoming.get("caller_uri"):
-                        payload["caller_uri"] = sip.pending_incoming["caller_uri"]
-                    await self._ws_broadcast_fn(payload)
-                except Exception:
-                    _LOGGER.exception("WS broadcast error")
+        # Snapshot the WS payload before mutating state or awaiting I/O so
+        # critical local actions (HomeKit doorbell callbacks, ring photos/clips,
+        # keyframe bursts, call timers) run immediately and cannot be delayed
+        # behind a stalled WebSocket client.
+        ws_payload = None
+        if (self._ws_broadcast_fn
+                and msg_type in ("ring", "ring_ended", "call_started", "call_ended", "registered", "error")
+                and not (msg_type == "ring" and self._busy_now)
+                and not stale_end):
+            ws_payload = {
+                "type": msg_type, "msg": msg,
+                "registered": sip.registered, "in_call": sip.in_call,
+            }
+            # Include caller URI so clients can identify which panel is ringing
+            if msg_type == "ring" and sip.pending_incoming.get("caller_uri"):
+                ws_payload["caller_uri"] = sip.pending_incoming["caller_uri"]
 
         if msg_type == "ring_ended":
             self._cancel_away()  # squillo annullato: niente messaggio per lui
             if not self._busy_now:
+                # Ring preview ended without becoming an answered call: stop any
+                # pending SNAPSHOT_DELAY photo refinement from capturing frames
+                # of a subsequent unrelated outgoing view. Keep _ring_gen intact
+                # so this ring's own MP4/AAC clip still updates last_clip.
+                self._photo_gen += 1
                 self._video_ended()
             # Finita l'anteprima si chiude /av, e go2rtc lo riapre: non è uno spettatore.
             if self._stream_viewers:
                 self._auto_ended_at = time.monotonic()
         elif msg_type == "call_started":
+            if sip.call_state.get("incoming") is False:
+                # An outgoing view started: never let a prior ring's delayed
+                # photo capture overwrite ultimo_squillo.jpg with this view.
+                self._photo_gen += 1
             self._start_call_timeout()
             self._start_keyframe_loop()
         elif stale_end:
@@ -1456,6 +1469,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             self._request_keyframe()
 
             if R.SNAPSHOT_DIR:
+                self._ring_gen += 1
+                self._photo_gen += 1
+                ring_gen = self._ring_gen
                 now = datetime.now().astimezone()
                 # Millisecondi: due squilli nello stesso secondo (CANCEL e INVITE nuovo)
                 # restano due voci, ognuna col suo esito e la sua foto.
@@ -1467,7 +1483,11 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                 self._spawn(self._ring_log(lambda rings: rings.append(ring)), "ring log")
                 # Clip come un Ring: il video dello squillo, dall'anteprima alla fine (o
                 # alla fine della chiamata se rispondiamo noi), fino a CLIP_MAX_S.
-                frame_grabber.record(os.path.join(R.SNAPSHOT_DIR, stem + ".mp4"), CLIP_MAX_S, self._clip_done)
+                frame_grabber.record(
+                    os.path.join(R.SNAPSHOT_DIR, stem + ".mp4"),
+                    CLIP_MAX_S,
+                    functools.partial(self._clip_done, gen=ring_gen),
+                )
                 if self._photo_task:
                     self._photo_task.cancel()
                 self._photo_task = asyncio.create_task(self._save_ring_photo(name))
@@ -1483,6 +1503,12 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # "ring_ended": un INVITE risposto passa da "call_started", non da lì.
         if self._was_ringing and not self.is_ringing:
             self._ring_over()
+
+        if ws_payload is not None and self._ws_broadcast_fn:
+            try:
+                await self._ws_broadcast_fn(ws_payload)
+            except Exception:
+                _LOGGER.exception("WS broadcast error")
 
     def _answered_elsewhere(self, cid: str | None = None) -> None:
         """Another device answered the last ring (indoor monitor, Vimar app): the ring

@@ -1054,12 +1054,27 @@ async def restore_sps_pps(store) -> None:
     """SPS/PPS dell'ultima chiamata dallo storage di HA (Store, uno per entry) al
     protocollo video, e da qui in poi ogni coppia diversa che la targa manda viene
     salvata. Senza, la prima /av dopo un riavvio di HA non ha sprop nell'SDP e aspetta
-    l'SPS in banda (~6 s sulla 40515 se la richiesta di keyframe tarda)."""
+    l'SPS in banda (~6 s sulla 40515 se la richiesta di keyframe tarda).
+
+    Pre-direction-isolation stores (no ``by_direction`` marker) stored incoming
+    rings and outgoing views under the same bare panel key: on a 40517 where
+    rings are 720x576 and outgoing views are 320x240, trusting a bare legacy
+    entry as an outgoing view would seed the wrong resolution. Migrate any
+    unclassified legacy pair to ``""`` (snapshot-only fallback, ignored by
+    ``own_only=True``) until each direction learns its own in-band SPS/PPS.
+    """
     saved = await store.async_load()
-    try:  # {"panels": {"55001": {"sps": b64, "pps": b64}, ...}}
-        video_proto._ps_by_panel = {
+    try:  # {"panels": {"55001": {"sps": b64, "pps": b64}, ...}, "by_direction": True}
+        panels = {
             str(k): (base64.b64decode(v["sps"]), base64.b64decode(v["pps"]))
             for k, v in saved["panels"].items()}
+        if saved.get("by_direction"):
+            video_proto._ps_by_panel = panels
+        elif panels:
+            # Legacy store without direction separation: keep one pair as generic
+            # snapshot-only fallback ("") so first-ring photos still decode
+            # immediately without poisoning own_only=True transcode/SDP/clips.
+            video_proto._ps_by_panel = {"": next(iter(panels.values()))}
     except (TypeError, KeyError, ValueError, AttributeError):
         try:  # formato di prima di 787bb87 (una sola coppia, non per targa): tenuta
             # come fallback generico invece di perderla al primo riavvio dopo
@@ -1073,8 +1088,11 @@ async def restore_sps_pps(store) -> None:
     # if unload sets global `video_proto = None` during the 5 s delay.
     vp = video_proto
     vp.on_sps_pps = lambda: store.async_delay_save(
-        lambda: {"panels": {k: {"sps": base64.b64encode(s).decode(), "pps": base64.b64encode(p).decode()}
-                            for k, (s, p) in vp._ps_by_panel.items()}}, 5)
+        lambda: {
+            "panels": {k: {"sps": base64.b64encode(s).decode(), "pps": base64.b64encode(p).decode()}
+                       for k, (s, p) in vp._ps_by_panel.items()},
+            "by_direction": True,
+        }, 5)
 
 
 def panel_id(uri: str | None) -> str | None:

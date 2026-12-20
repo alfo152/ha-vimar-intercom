@@ -422,6 +422,25 @@ def test_audio_and_json_go_to_every_client_and_dead_ones_are_dropped(init, tmp_p
     assert good.sent[-1] == '{"type": "ring"}' and clients == {good}
 
 
+def test_a_stalled_ws_client_times_out_without_blocking_other_clients(init, monkeypatch, tmp_path):
+    """A half-open mobile WS client whose send_str hangs must time out and be
+    dropped concurrently instead of stalling control broadcasts to live clients."""
+    monkeypatch.setattr(init, "WS_CONTROL_SEND_TIMEOUT", 0.05)
+    hass = _hass(tmp_path)
+    hub = _setup(init, hass, _entry())
+    clients = hass.data[init.DOMAIN]["e1"]["audio_ws_clients"]
+
+    class _StuckStr:
+        async def send_str(self, s):
+            await asyncio.Event().wait()
+
+    stuck, good = _StuckStr(), _Client()
+    clients.update({stuck, good})
+    asyncio.run(asyncio.wait_for(hub.broadcast({"type": "ring"}), timeout=0.5))
+    assert good.sent == ['{"type": "ring"}']
+    assert clients == {good}
+
+
 def test_one_slow_client_does_not_hold_the_others(init, tmp_path):
     """#53, then #54's review: a client that never finishes sending must not delay
     the next packet of anyone. ws_send_bytes only enqueues, so it returns at once and

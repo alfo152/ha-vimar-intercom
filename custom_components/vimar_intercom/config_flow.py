@@ -129,7 +129,7 @@ async def _test_sip_registration(
             my_ip, my_port = sock.getsockname()[:2]
 
             def make_register(auth_hdr: str | None = None, seq: int = 1,
-                              expires: int = 60) -> bytes:
+                              expires: int = 60, auth_name: str = "Authorization") -> bytes:
                 contact = f"<sip:{sip_user}@{my_ip}:{my_port}>"
                 if device_uuid:
                     contact += f';+sip.instance="<urn:uuid:{device_uuid}>"'
@@ -149,17 +149,19 @@ async def _test_sip_registration(
                 if device_imei:
                     lines.append(f"Mobile-IMEI: {device_imei}")
                 if auth_hdr:
-                    lines.append(f"Authorization: {auth_hdr}")
+                    lines.append(f"{auth_name}: {auth_hdr}")
                 lines += ["Content-Length: 0", "", ""]
                 return "\r\n".join(lines).encode()
 
-            def drop_binding(auth_hdr: str | None, seq: int) -> None:
+            def drop_binding(auth_hdr: str | None, seq: int,
+                             auth_name: str = "Authorization") -> None:
                 """Best effort: the test result stands whatever the answer."""
                 if not unregister:
                     return
                 try:
                     sock.settimeout(min(timeout, 2.0))
-                    sock.send(make_register(auth_hdr=auth_hdr, seq=seq, expires=0))
+                    sock.send(make_register(
+                        auth_hdr=auth_hdr, seq=seq, expires=0, auth_name=auth_name))
                     read_final()
                 except OSError as exc:  # socket.timeout included
                     _LOGGER.debug("SIP test: unregister not confirmed (%s)", exc)
@@ -192,16 +194,17 @@ async def _test_sip_registration(
             challenge = _parse_challenge(response)
             if not challenge.get("nonce") or not challenge.get("realm"):
                 return False, "Challenge without nonce/realm"
+            auth_name = "Proxy-Authorization" if " 407" in first else "Authorization"
             auth = _digest_header(
                 user=sip_user, password=sip_password,
                 realm=challenge["realm"], nonce=challenge["nonce"], uri=uri,
                 qop=challenge.get("qop", ""), opaque=challenge.get("opaque", ""),
                 cnonce=secrets.token_hex(4),
             )
-            sock.send(make_register(auth_hdr=auth, seq=2))
+            sock.send(make_register(auth_hdr=auth, seq=2, auth_name=auth_name))
             first2 = read_final().split("\r\n", 1)[0]
             if " 200" in first2:
-                drop_binding(auth, 3)
+                drop_binding(auth, 3, auth_name=auth_name)
                 return True, "Registration succeeded"
             return False, refused(first2) if " 503" in first2 else f"Authentication refused: {first2}"
 
@@ -306,7 +309,7 @@ async def _test_cloud_registration(
                     sock.settimeout(timeout)
                     my_ip, my_port = sock.getsockname()[:2]
 
-                    def make_register(auth_hdr=None, seq=1):
+                    def make_register(auth_hdr=None, seq=1, auth_name="Authorization"):
                         # Called only in this iteration: my_ip/my_port are the current socket's.
                         contact = f"<sip:{sip_user}@{my_ip}:{my_port};transport=tls>"  # noqa: B023
                         if device_uuid:
@@ -329,7 +332,7 @@ async def _test_cloud_registration(
                         if device_imei:
                             lines.append(f"Mobile-IMEI: {device_imei}")
                         if auth_hdr:
-                            lines.append(f"Authorization: {auth_hdr}")
+                            lines.append(f"{auth_name}: {auth_hdr}")
                         lines += ["Content-Length: 0", "", ""]
                         return "\r\n".join(lines).encode()
 
@@ -359,13 +362,14 @@ async def _test_cloud_registration(
                     challenge = _parse_challenge(response)
                     if not challenge.get("nonce") or not challenge.get("realm"):
                         return False, "Cloud challenge without nonce/realm"
+                    auth_name = "Proxy-Authorization" if " 407" in first else "Authorization"
                     auth = _digest_header(
                         user=sip_user, password=sip_password,
                         realm=challenge["realm"], nonce=challenge["nonce"], uri=uri,
                         qop=challenge.get("qop", ""), opaque=challenge.get("opaque", ""),
                         cnonce=secrets.token_hex(4),
                     )
-                    sock.sendall(make_register(auth_hdr=auth, seq=2))
+                    sock.sendall(make_register(auth_hdr=auth, seq=2, auth_name=auth_name))
                     final = read_final().split("\r\n", 1)[0]
                     if " 200" in final:
                         return True, f"Cloud registration succeeded via {host}"
@@ -405,10 +409,14 @@ async def _probe_transport(
         )
 
     async def _cloud() -> tuple[bool, str]:
+        sip_domain = credentials.get("sip_domain", "")
+        cloud_domain = credentials.get("cloud_domain") or (
+            "" if discovery.is_ip(sip_domain) else sip_domain
+        )
         return await _test_cloud_registration(
             sip_user=credentials["sip_user"],
             sip_password=credentials["sip_password"],
-            cloud_domain=credentials.get("cloud_domain", ""),
+            cloud_domain=cloud_domain,
             cloud_proxy=credentials.get("cloud_proxy") or DEFAULT_CLOUD_PROXY,
             device_imei=identity.get("device_imei", ""),
             device_uuid=identity.get("device_uuid", ""),
@@ -695,6 +703,7 @@ class VimarIntercomConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     KEY_SIP_USER:     sip_user,
                     KEY_SIP_PASSWORD: sip_password,
                     KEY_SIP_DOMAIN:   sip_domain,
+                    KEY_CLOUD_DOMAIN: "" if discovery.is_ip(sip_domain) else sip_domain,
                     KEY_SIP_HA1:      sip_ha1,
                     KEY_CLOUD_PROXY:  cloud_proxy,
                     KEY_GID: "", KEY_PLANT_TYPE: "", KEY_MAC: "",
@@ -856,11 +865,15 @@ class VimarIntercomConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self._credentials = credentials
                 identity = {k: entry.data[k] for k in ("device_imei", "device_uuid", "device_name")
                             if entry.data.get(k)}
-                wanted_local = entry.data.get(KEY_USE_LOCAL_UDP, True)
+                # Read effective network settings from merged data + options:
+                # OptionsFlow saves transport / proxy changes in entry.options,
+                # so probing entry.data alone would test stale values.
+                conf = {**entry.data, **entry.options}
+                wanted_local = conf.get(KEY_USE_LOCAL_UDP, True)
                 use_local_udp, ok, msg = await _probe_transport(
                     credentials,
-                    local_proxy=entry.data.get(KEY_LOCAL_PROXY, ""),
-                    local_udp_port=int(entry.data.get(KEY_LOCAL_UDP_PORT, DEFAULT_LOCAL_UDP_PORT)),
+                    local_proxy=conf.get(KEY_LOCAL_PROXY, ""),
+                    local_udp_port=int(conf.get(KEY_LOCAL_UDP_PORT, DEFAULT_LOCAL_UDP_PORT)),
                     identity=identity,
                     prefer_local=wanted_local,
                     local_domain=self._local_test_domain(),
@@ -878,12 +891,19 @@ class VimarIntercomConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     # new credentials (HA 2026.12). One that is not set up has no listener.
                     finish = (self.async_update_and_abort if _entry_loaded(entry)
                               else self.async_update_reload_and_abort)
+                    extra: dict = {}
+                    if moved and KEY_USE_LOCAL_UDP in entry.options:
+                        # Options override entry.data at runtime: sync the
+                        # transport switch into options so reload does not
+                        # immediately flip back to the broken transport.
+                        extra["options"] = {**entry.options, KEY_USE_LOCAL_UDP: use_local_udp}
                     return finish(
                         entry,
                         unique_id=f"{credentials['sip_user']}@{credentials['sip_domain']}",
                         data_updates={**credentials, KEY_USE_LOCAL_UDP: use_local_udp,
                                       KEY_SETUP_NOTE: msg if moved else ""},
                         reason="reconfigure_transport_changed" if moved else "reconfigure_successful",
+                        **extra,
                     )
 
         return self.async_show_form(
