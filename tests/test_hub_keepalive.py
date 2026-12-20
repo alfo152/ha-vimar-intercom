@@ -243,6 +243,25 @@ def test_the_granted_expiry_prefers_our_own_binding(monkeypatch, extra, expected
     assert sip._granted_expires(hdrs) == expected
 
 
+@pytest.mark.parametrize("extra, expected", [
+    # "²" passes str.isdigit() but int() refuses it
+    ("Expires: ²\r\n", None),
+    # more digits than int() converts (sys.get_int_max_str_digits, 4300)
+    ("Expires: " + "9" * 5000 + "\r\n", None),
+    # int() takes it, the float in renew_delay does not: the keepalive task died
+    ("Expires: " + "9" * 400 + "\r\n", None),
+    ('Contact: <sip:12345@192.0.2.5:5070>;+sip.instance="<urn:uuid:ours>";expires='
+     + "9" * 5000 + "\r\nExpires: 60\r\n", 60),
+], ids=["superscript", "too-many-digits", "overflows-a-float", "contact-too-many-digits"])
+def test_an_expiry_that_is_not_a_number_counts_as_unsaid(monkeypatch, extra, expected):
+    # A REGISTER 200 with such a value raised ValueError in do_register:
+    # the registration failed on every attempt.
+    monkeypatch.setattr(sip.R, "DEVICE_UUID", "ours")
+    monkeypatch.setattr(sip, "MY_IP", None)
+    _, hdrs, *_ = sip._parse(_ok200(extra))
+    assert sip._granted_expires(hdrs) == expected
+
+
 @pytest.mark.parametrize("expires, warned", [(60, True), (3600, False)])
 def test_a_short_granted_expiry_is_a_warning(monkeypatch, caplog, expires, warned):
     async def _send_request(_msg, _cid):

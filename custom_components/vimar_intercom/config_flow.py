@@ -169,8 +169,7 @@ async def _test_sip_registration(
                 deadline = time.monotonic() + timeout
                 while time.monotonic() < deadline:
                     message = sock.recv(65535).decode(errors="replace")
-                    parts = message.split("\r\n", 1)[0].split(" ")
-                    if len(parts) > 1 and parts[1].isdigit() and int(parts[1]) >= 200:
+                    if _is_final(message):
                         return message
                 raise TimeoutError
 
@@ -219,6 +218,21 @@ async def _test_sip_registration(
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, _run)
+
+
+def _is_final(message: str) -> bool:
+    """Whether a SIP response is final (status 200 or more).
+
+    A status int() cannot read is not: str.isdigit() lets "²00" through and
+    int() refuses it, as it refuses more than 4300 digits.
+    """
+    parts = message.split("\r\n", 1)[0].split(" ")
+    if len(parts) < 2 or not parts[1].isdecimal():
+        return False
+    try:
+        return int(parts[1]) >= 200
+    except ValueError:
+        return False
 
 
 def _parse_challenge(response: str) -> dict[str, str]:
@@ -331,8 +345,7 @@ async def _test_cloud_registration(
                             while b"\r\n\r\n" in buffer:
                                 head, _, buffer = buffer.partition(b"\r\n\r\n")
                                 message = head.decode(errors="replace")
-                                parts = message.split("\r\n", 1)[0].split(" ")
-                                if len(parts) > 1 and parts[1].isdigit() and int(parts[1]) >= 200:
+                                if _is_final(message):
                                     return message
                         raise TimeoutError
 

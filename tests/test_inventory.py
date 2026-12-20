@@ -283,6 +283,21 @@ class TestHardening:
         inventory.note_binding(contact.format(0))
         assert inventory.snapshot()[0]["expires"] == 0
 
+    def test_a_quoted_display_name_is_not_read_as_the_uri_or_a_parameter(self):
+        name = r'"a \" sip:999@nowhere;expires=0" '
+        inventory = inv.DeviceInventory()
+        bound = inventory.note_binding(name + "<sip:60999@1.1.1.1>;expires=900")
+        assert (bound.sip_id, bound.address, bound.expires) == ("60999", "1.1.1.1", 900)
+        peer = inventory.note_peer({"from": name + "<sip:55001@d>;tag=1", "mobile-imei": "abc"})
+        assert peer.sip_id == "55001"
+
+    def test_an_expires_int_cannot_read_is_no_lifetime(self):
+        # int() refuses more than 4300 digits: the ValueError left the other
+        # bindings of the same 200 OK out of the list.
+        inventory = inv.DeviceInventory()
+        device = inventory.note_binding("<sip:60999@1.1.1.1>;expires=" + "9" * 5000)
+        assert (device.sip_id, device.expires) == ("60999", None)
+
     def test_a_missing_boolean_does_not_clear_a_known_one(self):
         inventory = inv.DeviceInventory()
         inventory.note_binding('<sip:60999@1.1.1.1>;+sip.instance="<urn:uuid:ours>";expires=900',

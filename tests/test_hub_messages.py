@@ -44,6 +44,18 @@ def test_a_command_uri_accepts_only_plant_uris_and_ids(monkeypatch):
     assert hub_mod._command_uri("55002\r\nX: y") is None
 
 
+@pytest.mark.parametrize("sdp, expected", [
+    ("m=audio 4000 RTP/AVP 0\r\nm=video 5000 RTP/AVP 96\r\n", True),
+    ("m=video 0 RTP/AVP 96\r\n", False),
+    ("m=audio 4000 RTP/AVP 0\r\n", False),
+    # more digits than int() converts: parse_sdp reads such a port as 0, and
+    # the ValueError dropped the rest of the ring's stats (ring_count, cid...)
+    ("m=video " + "9" * 5000 + " RTP/AVP 96\r\n", False),
+], ids=["video", "declined", "audio-only", "too-many-digits"])
+def test_offers_video_reads_the_video_port(sdp, expected):
+    assert hub_mod._offers_video(sdp) is expected
+
+
 def test_the_connection_properties_follow_the_transport(plain_hub, monkeypatch):
     monkeypatch.setattr(R, "LOCAL_PROXY", "192.0.2.10")
     monkeypatch.setattr(R, "SIP_PROXY", "sip.example")
@@ -266,6 +278,17 @@ def test_a_truncated_init_status_is_read_by_the_regex_fallback(plain_hub):
 def test_non_list_timeout_values_are_ignored(plain_hub):
     plain_hub._apply_apt_params({"vm_timeout_values": "15,30", "vm_timeout": "x"})
     assert "vm_timeout_values" not in plain_hub.stats and "vm_timeout" not in plain_hub.stats
+
+
+def test_a_timeout_that_int_cannot_read_is_ignored(plain_hub):
+    # "²" passes str.isdigit() and int() refuses it, as it refuses more than
+    # 4300 digits: the ValueError dropped the rest of the reply (GID here).
+    plain_hub._parse_init_status_reply(
+        'GET_INIT_STATUS_REPLY;[{"PARAM": "vm_timeout_values", "VALUE": ["5", "²", "' + "9" * 5000 + '"]},'
+        ' {"PARAM": "vm_timeout", "VALUE": "²"}, {"PARAM": "GID", "VALUE": "g1"}]')
+    assert plain_hub.stats["vm_timeout_values"] == [5]
+    assert "vm_timeout" not in plain_hub.stats
+    assert plain_hub.stats["apt_gid"] == "g1"
 
 
 def test_apt_params_changed_ignores_what_it_cannot_read(plain_hub):

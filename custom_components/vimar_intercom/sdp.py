@@ -3,6 +3,7 @@
 Also the local SRTP keys our last SDP advertised, which setup_media encrypts with.
 """
 
+import base64
 import logging
 import os
 import time
@@ -107,7 +108,7 @@ def _line_security(offer: dict | None, kind: str) -> tuple[bool, dict | None]:
         return True, {"tag": line.get("crypto_tag") or "1",
                       "suite": line.get("crypto_suite") or _DEFAULT_CRYPTO["suite"]}
     _LOGGER.warning("SDP: m=%s offers RTP/SAVP without a supported crypto suite "
-                    "(%s): line refused", kind,
+                    "and usable key (%s): line refused", kind,
                     ", ".join(c.get("suite", "?") for c in line.get("crypto", [])) or "none")
     return False, None
 
@@ -236,6 +237,16 @@ def _loggable(section: dict | None) -> dict:
     return {k: v for k, v in (section or {}).items() if k != "crypto_key"}
 
 
+def _usable_key(key: str) -> bool:
+    """Whether an a=crypto key is one SRTPContext can take: base64 (decoded
+    the same lenient way) of at least the 30 bytes of a master key and salt.
+    Any other key made setup_media raise after our answer was sent."""
+    try:
+        return len(base64.b64decode(key)) >= 30
+    except ValueError:  # binascii.Error: bad padding
+        return False
+
+
 def parse_sdp(sdp_text):
     # "order" lists the m-lines as offered. A section the SDP lacks stays an
     # empty dict (no "port"): it is not a line of this session. Any other
@@ -287,15 +298,16 @@ def parse_sdp(sdp_text):
                 sec.setdefault("crypto", []).append({"tag": tag, "suite": suite})
                 # The key used for this line: the first a=crypto with a suite
                 # we support, only on an RTP/SAVP line (on RTP/AVP it means
-                # nothing).
-                if sec.get("secure") and "crypto_key" not in sec and suite in _SRTP_SUITES:
-                    sec.update(crypto_key=parts[2][7:].split("|", 1)[0],
-                               crypto_tag=tag, crypto_suite=suite)
+                # nothing) and with a key SRTP can use.
+                key = parts[2][7:].split("|", 1)[0]
+                if (sec.get("secure") and "crypto_key" not in sec and suite in _SRTP_SUITES
+                        and _usable_key(key)):
+                    sec.update(crypto_key=key, crypto_tag=tag, crypto_suite=suite)
     session_dir = result.pop("session", {}).get("dir")
     for section in ("audio", "video"):
         line = result[section]
         if line.get("port") and line.get("secure") and "crypto_key" not in line:
-            # RTP/SAVP with no crypto suite we support: our answer refuses it
+            # RTP/SAVP with no crypto suite we support (or no usable key): our answer refuses it
             # with port 0 (_line_security), so no media may be set up on it.
             line["refused"] = True
     for section in ("audio", "video"):

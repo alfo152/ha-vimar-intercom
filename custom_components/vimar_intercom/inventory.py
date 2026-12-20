@@ -28,9 +28,12 @@ from dataclasses import asdict, dataclass, field
 _SIP_ID = re.compile(r"sips?:([^@;>\s]{1,128})@")
 _URI_HOST = re.compile(r"sips?:[^@;>\s]{1,128}@([^;>\s]{1,255})")
 _INSTANCE = re.compile(r'\+sip\.instance\s*=\s*"?<?urn:uuid:([^">\s;]+)', re.I)
-_EXPIRES = re.compile(r";\s*expires\s*=\s*(\d+)", re.I)
+# Bounded: int() raises on thousands of digits, and no lifetime needs more than 10.
+_EXPIRES = re.compile(r";\s*expires\s*=\s*(\d{1,10})(?!\d)", re.I)
 _RECEIVED = re.compile(r";\s*received\s*=\s*([^;\s]+)", re.I)
 _RPORT = re.compile(r";\s*rport\s*=\s*(\d+)", re.I)
+# A leading quoted display name (RFC 3261 25.1): whatever it holds is not the URI.
+_DISPLAY_NAME = re.compile(r'\s*"(?:[^"\\]|\\.)*"')
 
 
 # Longest text kept per field: these values come from any SIP peer.
@@ -54,14 +57,20 @@ def mask_device_id(device_id: str) -> str:
     return MASK_PREFIX + device_id[-6:]
 
 
+def _after_name(value: str) -> str:
+    """A From/To/Contact value without its quoted display name."""
+    match = _DISPLAY_NAME.match(value or "")
+    return value[match.end():] if match else value or ""
+
+
 def sip_id(value: str) -> str:
     """The SIP user inside a URI or a From/To header."""
-    match = _SIP_ID.search(value or "")
+    match = _SIP_ID.search(_after_name(value))
     return match.group(1) if match else ""
 
 
 def _uri_host(value: str) -> str:
-    match = _URI_HOST.search(value or "")
+    match = _URI_HOST.search(_after_name(value))
     return match.group(1) if match else ""
 
 
@@ -115,6 +124,7 @@ class DeviceInventory:
         device is registered now, and for how long: it is the only source that
         also lists devices that are not talking at the moment.
         """
+        contact = _after_name(contact)  # ";expires=" in a name is not a parameter
         if not contact:
             return None
         user = sip_id(contact)

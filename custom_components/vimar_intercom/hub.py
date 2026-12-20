@@ -95,8 +95,11 @@ def _command_uri(target: str) -> str | None:
 def _offers_video(sdp: str | None) -> bool:
     """True when an SDP offer has an m=video line with a non-zero port."""
     for m in re.finditer(r"^m=video[ \t]+(\d+)", sdp or "", re.M):
-        if int(m.group(1)) != 0:
-            return True
+        try:
+            if int(m.group(1)) != 0:
+                return True
+        except ValueError:  # over 4300 digits: parse_sdp reads it as port 0
+            continue
     return False
 
 
@@ -1107,7 +1110,8 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # Senza target: la targa che apre la porta (R.DOOR_TARGET, dalla
         # rubrica), non l'SGA — su un 2FV2 l'SGA risponde 200 e non apre.
         uri = sip_uri(target) if target else R.DOOR_ESTERNO
-        door_target = target or R.DOOR_TARGET
+        # The id as it is in the URI (cleaned): the phonebook is asked for the same panel.
+        door_target = (validate.sip_target(target) if target else None) or R.DOOR_TARGET
         # The body is the phonebook's MSG for that panel's door actuator (#58);
         # OPEN_2F only when the phonebook has none. An explicit command wins.
         if command:
