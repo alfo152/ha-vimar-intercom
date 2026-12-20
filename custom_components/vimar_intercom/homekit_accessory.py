@@ -89,6 +89,7 @@ from .homekit_transcode import (
     DEFAULT_MAX_WIDTH,
     MIN_BITRATE,
     Transcoder,
+    budget_video_target,
 )
 from .homekit_video import DirectVideo
 
@@ -394,7 +395,7 @@ class VimarDoorbell(Camera):
         for key, default in defaults.items():
             vals = [t[key] for t in targets if key in t]
             out[key] = min(vals) if vals else default
-        return out
+        return budget_video_target(out)
 
     @staticmethod
     def _transcoder_fits(

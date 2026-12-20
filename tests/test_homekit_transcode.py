@@ -567,3 +567,80 @@ def test_transcoder_unexpected_exit_invokes_on_exit(monkeypatch):
 
     t = asyncio.run(scenario())
     assert exited == [t]
+
+
+def test_budget_video_target_prevents_bitrate_starvation():
+    """HomeKit negotiated resolution/fps ceilings are clamped to match the
+    available bitrate so 720x576@25fps rings never starve at 132 kbit/s."""
+    # Severely constrained cellular (<=100k): 320x240 @ 12 fps
+    assert tc.budget_video_target({
+        "max_bitrate": 80, "max_width": 640, "max_height": 480, "max_fps": 30,
+    }) == {"max_bitrate": 80, "max_width": 320, "max_height": 240, "max_fps": 12}
+    # Home Hub cellular (132k): 480x360 @ 15 fps even when Hub asks for 720p@30
+    assert tc.budget_video_target({
+        "max_bitrate": 132, "max_width": 1280, "max_height": 720, "max_fps": 30,
+    }) == {"max_bitrate": 132, "max_width": 480, "max_height": 360, "max_fps": 15}
+    # Never exceeds a tighter HomeKit ceiling (e.g. 320x240@10 negotiated at 132k)
+    assert tc.budget_video_target({
+        "max_bitrate": 132, "max_width": 320, "max_height": 240, "max_fps": 10,
+    }) == {"max_bitrate": 132, "max_width": 320, "max_height": 240, "max_fps": 10}
+    # HomeKit LAN (299k): 640x480 @ 15 fps (matches 300k ring prewarm)
+    assert tc.budget_video_target({
+        "max_bitrate": 299, "max_width": 1280, "max_height": 720, "max_fps": 30,
+    }) == {"max_bitrate": 299, "max_width": 640, "max_height": 480, "max_fps": 15}
+    # High-bitrate LAN (>350k): keeps full negotiated dimensions, caps fps at 25
+    assert tc.budget_video_target({
+        "max_bitrate": 500, "max_width": 1280, "max_height": 720, "max_fps": 30,
+    }) == {"max_bitrate": 500, "max_width": 1280, "max_height": 720, "max_fps": 25}
+
+
+def test_begin_compresses_mid_gop_backlog_and_keeps_live_timestamps_continuous():
+    """Joining mid-GOP on a 25 fps ring (e.g. 15 frames / 600 ms backlog) must
+    compress intermediate frames to 1-tick spacing so ffmpeg decodes all
+    references while `select` skips encoding them, and adjust AvRtp.ts_off so
+    subsequent live packets continue smoothly from the live edge."""
+    import struct as st
+
+    sent: list[bytes] = []
+
+    class CaptureFeed:
+        def sendto(self, data, _addr):
+            sent.append(data)
+
+        def close(self):
+            pass
+
+    def mk(seq, ts, ssrc=0x1111, payload=b"\x41\x00"):
+        return st.pack("!BBHII", 0x80, 96, seq, ts, ssrc) + payload
+
+    t = tc.Transcoder(None, None, max_bitrate=132, max_width=480, max_height=360, max_fps=15)
+    t._feed.close()
+    t._feed = CaptureFeed()
+    prefix = [mk(100, 90000, payload=b"\x78\x00\x01\x67")]
+    gop = [mk(100 + i, 90000 + i * 3600) for i in range(15)]
+    t._backlog_fn = lambda: (prefix, gop)
+    t.begin()
+
+    # Prefix + frame 0 stay at 90000; frames 1..13 sit at 90001..90013 (< 1 ms);
+    # frame 14 (live edge) sits at 90000 + 9000 = 99000.
+    ts_out = [st.unpack_from("!I", p, 4)[0] for p in sent]
+    assert ts_out[0] == 90000 and ts_out[1] == 90000
+    assert ts_out[2:15] == [90000 + i for i in range(1, 14)]
+    assert ts_out[15] == 99000
+
+    # A late fragment of frame 14 (orig ts = 90000 + 14*3600 = 140400) lands at
+    # the exact same 99000, and live frame 15 (144000) lands at 99000 + 3600.
+    t.feed(mk(115, 90000 + 14 * 3600))
+    t.feed(mk(116, 90000 + 15 * 3600))
+    assert st.unpack_from("!I", sent[-2], 4)[0] == 99000
+    assert st.unpack_from("!I", sent[-1], 4)[0] == 102600
+
+    # Short GOP (<= 2 frames) or mixed-SSRC GOP is left untouched.
+    t2 = tc.Transcoder(None, None)
+    t2._feed.close()
+    short_gop = [mk(1, 90000), mk(2, 93600)]
+    assert t2._compress_backlog([], short_gop) == ([], short_gop, None)
+    mixed = [mk(1, 90000, ssrc=1), mk(2, 93600, ssrc=1), mk(3, 120000, ssrc=2)]
+    assert t2._compress_backlog([], mixed) == ([], mixed, None)
+    tiny_span = [mk(1, 90000), mk(2, 90100), mk(3, 90200)]
+    assert t2._compress_backlog([], tiny_span) == ([], tiny_span, None)

@@ -533,3 +533,32 @@ def test_udp_oserror_does_not_crash_direct_video(rig):
         dv.send_bye()
     finally:
         dv._tr = real_tr
+
+
+def test_tmmbr_tracks_min_and_last_and_logs_on_stop(rig, caplog):
+    """DirectVideo records both minimum and latest TMMBR bitrates and prints
+    them in its close summary for live cellular diagnostics."""
+    import logging
+
+    dv, _received, _run, phone, ours, loop = rig
+    caplog.set_level(logging.INFO, logger=video.__name__)
+
+    def send_tmmbr(kbps: int):
+        bps = kbps * 1000
+        exp = 0
+        mant = bps
+        while mant > 0x1FFFF:
+            mant >>= 1
+            exp += 1
+        word = (exp << 26) | (mant << 9)
+        pkt = struct.pack("!BBHIIII", 0x83, 205, 4, 0x5555, 0, SSRC, word)
+        phone.sendto(dv.phone_rtcp.protect(pkt), ours)
+
+    send_tmmbr(200)
+    send_tmmbr(96)
+    send_tmmbr(150)
+    loop.run_until_complete(asyncio.sleep(0.05))
+    assert dv.stats["tmmbr_min_kbps"] == 96
+    assert dv.stats["tmmbr_last_kbps"] == 150
+    loop.run_until_complete(dv.stop())
+    assert "TMMBR min=96k last=150k" in caplog.text

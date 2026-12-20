@@ -118,7 +118,7 @@ class DirectVideo:
         self.on_tmmbr = None
         self.stats = {"packets": 0, "octets": 0, "backlog": 0, "late_dropped": 0,
                       "rtcp_in": {}, "keyframe_requests": 0,
-                      "tmmbr_last_kbps": None,
+                      "tmmbr_last_kbps": None, "tmmbr_min_kbps": None,
                       # Where packets get lost: before us (the panel, the
                       # relay) or after us (the Wi-Fi to the phone).
                       "upstream_missing": 0, "upstream_late": 0,
@@ -368,6 +368,8 @@ class DirectVideo:
             return
         kbps = max(1, lowest_bps // 1000)
         self.stats["tmmbr_last_kbps"] = kbps
+        prev_min = self.stats["tmmbr_min_kbps"]
+        self.stats["tmmbr_min_kbps"] = kbps if prev_min is None else min(prev_min, kbps)
         if self.on_tmmbr:
             try:
                 self.on_tmmbr(kbps)
@@ -407,13 +409,17 @@ class DirectVideo:
             self._tr.close()
             self._tr = None
         st = self.stats
+        tmmbr_info = (
+            f" | TMMBR min={st['tmmbr_min_kbps']}k last={st['tmmbr_last_kbps']}k"
+            if st["tmmbr_last_kbps"] is not None else ""
+        )
         _LOGGER.info(
             "HomeKit: direct video closed. %d packets to the phone (%d from the initial "
             "group), %d backlog packets dropped | lost BEFORE us (panel/relay): %d, "
             "arrived late: %d | the phone asked for %d: %d we had and "
             "resent, %d we never had | RR: cumulative loss %s, jitter "
-            "max %.0f ms | RTCP from the phone %s",
+            "max %.0f ms%s | RTCP from the phone %s",
             st["packets"], st["backlog"], st["late_dropped"],
             st["upstream_missing"], st["upstream_late"],
             st["nack_lost"], st["nack_we_had"], st["nack_never_had"],
-            st["rr_cumulative_lost"], st["rr_jitter_max"] / 90, st["rtcp_in"])
+            st["rr_cumulative_lost"], st["rr_jitter_max"] / 90, tmmbr_info, st["rtcp_in"])

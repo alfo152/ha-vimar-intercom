@@ -2261,15 +2261,43 @@ def test_multi_view_high_tmmbr_does_not_starve_rate_limit_and_reconfigure_upscal
         FakeVideo.instances[0].on_tmmbr(299)
         assert a._last_reconfigure_at == 0.0
         assert a._transcoder is tc_low
-        # Cellular viewer closes, then LAN explicitly reconfigures to 640x480@30.
+        # Cellular viewer closes, then LAN explicitly reconfigures to high
+        # bitrate (500k) 640x480@30 (budgeted to 25 fps, max panel rate).
         await a.stop_stream(cell)
         del a.sessions["s2"]
-        assert await a.reconfigure_stream(lan, {"width": 640, "height": 480, "fps": 30, "v_max_bitrate": 299})
+        assert await a.reconfigure_stream(lan, {"width": 640, "height": 480, "fps": 30, "v_max_bitrate": 500})
         tc_hi = a._transcoder
         assert tc_hi is not tc_low
         assert (tc_hi.max_width, tc_hi.max_height, tc_hi.max_fps, tc_hi.max_bitrate) == (
-            640, 480, 30, 299)
+            640, 480, 25, 500)
         await a.stop_stream(lan)
+
+    asyncio.run(scenario())
+
+
+def test_cellular_132k_reconfigure_to_720p_keeps_480x360_15fps_without_restart(transcoding, acc):
+    """Exact live Home Hub 5G sequence: opens at 640x360@30fps v=132k, then 5 s
+    later sends reconfigure_stream(1280x720@30fps v=132k). Both budget cleanly
+    to 480x360@15fps 132k so a 720x576@25fps 40517 ring never pixelates into
+    QP-51 mush and never restarts ffmpeg mid-call."""
+    a, _procs, gate = acc
+    info = session()
+    a.sessions = {"s1": info}
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        assert await a.start_stream(info, {
+            "width": 640, "height": 360, "fps": 30, "v_max_bitrate": 132,
+        })
+        tc0 = a._transcoder
+        assert (tc0.max_width, tc0.max_height, tc0.max_fps, tc0.max_bitrate) == (
+            480, 360, 15, 132)
+        assert await a.reconfigure_stream(info, {
+            "width": 1280, "height": 720, "fps": 30, "v_max_bitrate": 132,
+        })
+        assert a._transcoder is tc0 and not tc0.stopped
+        await a.stop_stream(info)
 
     asyncio.run(scenario())
 
@@ -2388,11 +2416,12 @@ def test_suppressed_tmmbr_coalesces_and_viewer_close_upscales_encoder(
         await asyncio.sleep(0.10)
         assert a._transcoder.max_bitrate == 80
 
-        # Reset LAN to 299 and add a 96k cellular viewer, then close cellular:
-        # remaining LAN viewer upscales back to 299k automatically.
+        # Reset LAN to 299 and add a 96k cellular viewer (existing 80k encoder
+        # already fits <= 96k cleanly without a wasted restart); then close
+        # cellular and verify remaining LAN viewer upscales back to 299k.
         lan["v_target"]["max_bitrate"] = 299
         assert await a.start_stream(cell, {"width": 480, "height": 360, "fps": 15, "v_max_bitrate": 96})
-        assert a._transcoder.max_bitrate == 96
+        assert a._transcoder.max_bitrate <= 96
         await a.stop_stream(cell)
         await asyncio.sleep(0.10)
         assert a._transcoder.max_bitrate == 299

@@ -65,6 +65,39 @@ DEFAULT_MAX_HEIGHT = 480
 DEFAULT_MAX_FPS = 15
 MIN_FPS = 5
 MAX_FPS = 30
+# Bitrate-proportional quality caps: (max_bitrate_kbps, max_width, max_height, max_fps).
+# HomeKit's negotiated width/height/fps are ceilings, not floors. Apple Home
+# Hubs on cellular routinely open at 640x360@30fps v=132k and 5 s later send
+# reconfigure_stream(1280x720@30fps v=132k) while keeping bitrate pinned at
+# 132 kbit/s. On a 40517 incoming ring (720x576@25fps, 10.4 Mpx/s — 9x more
+# pixels/s than an outgoing 320x240@15fps view), passing 720x576@25fps into
+# 132 kbit/s drops to 0.013 bits/pixel (QP 51 macroblock mush) and restarts
+# ffmpeg mid-call for no bitrate gain. Keeping resolution and fps matched to
+# the bitrate budget keeps 132k rings crisp (~450x360@15fps, 4.3x higher bpp),
+# eliminates the pointless 5 s mid-call reconfigure restart, and aligns 299k LAN
+# views with the 640x480@15fps 300k ring prewarm.
+BITRATE_QUALITY_TIERS = (
+    (100, 320, 240, 12),
+    (160, 480, 360, 15),
+    (350, 640, 480, 15),
+)
+
+
+def budget_video_target(target: dict[str, int]) -> dict[str, int]:
+    """Clamp negotiated resolution and fps ceilings to what ``max_bitrate`` can
+    encode cleanly without QP-51 starvation (never exceeding HomeKit's limits)."""
+    out = dict(target)
+    bitrate = out.get("max_bitrate", DEFAULT_BITRATE)
+    for ceil_kbps, cap_w, cap_h, cap_fps in BITRATE_QUALITY_TIERS:
+        if bitrate <= ceil_kbps:
+            out["max_width"] = min(out.get("max_width", DEFAULT_MAX_WIDTH), cap_w)
+            out["max_height"] = min(out.get("max_height", DEFAULT_MAX_HEIGHT), cap_h)
+            out["max_fps"] = min(out.get("max_fps", DEFAULT_MAX_FPS), cap_fps)
+            return out
+    # High-bitrate LAN (>350 kbit/s): preserve full negotiated dimensions, cap
+    # fps at 25 (the fastest Vimar entrance panel rate).
+    out["max_fps"] = min(out.get("max_fps", DEFAULT_MAX_FPS), 25)
+    return out
 # 40 ms reorder window (down from 100 ms): rescues cloud relay reordering
 # (up to ~34 ms measured) without adding 100-220 ms stalls on every lost
 # packet of a 165 pkt/s 720x576 ring stream.
@@ -215,6 +248,7 @@ class Transcoder:
         # or stops matching, so compare views with that in mind.
         self._in_first_ts: int | None = None
         self._in_at: OrderedDict[int, float] = OrderedDict()
+        self._record_delay = True
         self._out_first_ts: int | None = None
         self.frame_delays: list[float] = []
         # The latest decoded picture, as JPEG (SNAPSHOT_FPS).
@@ -377,8 +411,46 @@ class Transcoder:
                 else:
                     shifted.append(pkt)
             prefix_list = shifted
-        for pkt in prefix_list + gop_list:
-            self._send(pkt)
+        # Mid-GOP join (e.g. a 5G HomeKit view opening 5 s into a 40517 ring,
+        # replacing the 300k prewarm with a 132k encoder): gop_list can hold
+        # 250+ packets (~40 frames = 1.6 s of past video). Feeding them with
+        # their original RTP timestamps makes ffmpeg decode AND re-encode all
+        # 40 stale frames at 10x speed, blasting ~32 KB and +1.4 s of RTP clock
+        # into DirectVideo.on_live() in ~150 ms — observed live on a 40517 over
+        # 5G as 855 ms RR jitter, FIR/PLI panic requests, and multi-second A/V
+        # buffer delay on the Home Hub.
+        #
+        # Compressing intermediate backlog frames (frames 1..N-2) to 1-tick
+        # (0.011 ms) spacing lets ffmpeg's H.264 decoder rebuild its full DPB
+        # reference state cleanly while the VFR `select` filter drops 100% of
+        # those stale intermediate frames before libx264. Frame 0 stays as the
+        # immediate opening IDR, frame N-1 (the live edge) lands one frame step
+        # later, and AvRtp.ts_off shifts live packets seamlessly onto that edge
+        # (~5 ms RFC 3550 jitter, zero burst, clean decode).
+        prefix_list, gop_list, live_ts_off = self._compress_backlog(prefix_list, gop_list)
+        # Skip recording synthetic 1-tick compressed intermediate timestamps in
+        # _in_at so _fed_at's median frame spacing stays accurate from frame 1.
+        live_edge_ts = (
+            struct.unpack_from("!I", gop_list[-1], 4)[0]
+            if live_ts_off is not None and gop_list and len(gop_list[-1]) >= 12
+            else None
+        )
+        first_ts = (
+            struct.unpack_from("!I", gop_list[0], 4)[0]
+            if live_ts_off is not None and gop_list and len(gop_list[0]) >= 12
+            else None
+        )
+        try:
+            for pkt in prefix_list + gop_list:
+                self._record_delay = not (
+                    live_edge_ts is not None and len(pkt) >= 12
+                    and struct.unpack_from("!I", pkt, 4)[0] not in (first_ts, live_edge_ts)
+                )
+                self._send(pkt)
+        finally:
+            self._record_delay = True
+        if live_ts_off is not None:
+            self._in_rtp.ts_off = (self._in_rtp.ts_off + live_ts_off) & 0xFFFFFFFF
         self._ready = True
         if self._on_ready:
             self._on_ready()    # anchor to the live stream, at the same instant
@@ -386,6 +458,52 @@ class Transcoder:
             "Transcoding started (%d panel packets, max %dx%d@%dfps %dk)",
             len(prefix_list) + len(gop_list), self.max_width, self.max_height,
             self.max_fps, self.max_bitrate)
+
+    def _compress_backlog(
+        self, prefix_list: list[bytes], gop_list: list[bytes],
+    ) -> tuple[list[bytes], list[bytes], int | None]:
+        """Compress intermediate frame timestamps in a multi-frame panel GOP so
+        ffmpeg decodes all reference frames while `select` skips stale ones."""
+        if len(gop_list) < 3 or any(len(p) < 12 for p in gop_list):
+            return prefix_list, gop_list, None
+        ssrc0 = struct.unpack_from("!I", gop_list[0], 8)[0]
+        if any(struct.unpack_from("!I", p, 8)[0] != ssrc0 for p in gop_list[1:]):
+            return prefix_list, gop_list, None
+        distinct_ts: list[int] = []
+        seen: set[int] = set()
+        for p in gop_list:
+            ts = struct.unpack_from("!I", p, 4)[0]
+            if ts not in seen:
+                seen.add(ts)
+                distinct_ts.append(ts)
+        # Ensure live edge passes select (>= 0.95 / max_fps) with headroom.
+        step = max(9000, int(90000 / self.max_fps) + 900)
+        if len(distinct_ts) <= 2 or len(distinct_ts) - 1 >= step:
+            return prefix_list, gop_list, None
+        ts_first, ts_last = distinct_ts[0], distinct_ts[-1]
+        span = (ts_last - ts_first) & 0xFFFFFFFF
+        if not (step < span < 0x80000000):
+            return prefix_list, gop_list, None
+        mapped_last = (ts_first + step) & 0xFFFFFFFF
+        ts_map = {ts_first: ts_first, ts_last: mapped_last}
+        for idx, orig_ts in enumerate(distinct_ts[1:-1], start=1):
+            ts_map[orig_ts] = (ts_first + idx) & 0xFFFFFFFF
+
+        def _remap(packets: list[bytes]) -> list[bytes]:
+            out = []
+            for p in packets:
+                if len(p) >= 12:
+                    orig = struct.unpack_from("!I", p, 4)[0]
+                    if orig in ts_map:
+                        b = bytearray(p)
+                        struct.pack_into("!I", b, 4, ts_map[orig])
+                        out.append(bytes(b))
+                        continue
+                out.append(p)
+            return out
+
+        live_ts_off = (mapped_last - ts_last) & 0xFFFFFFFF
+        return _remap(prefix_list), _remap(gop_list), live_ts_off
 
     async def _read_pictures(self, stdout) -> None:
         """Keep the latest JPEG. Read to the end whatever happens: a full
@@ -426,7 +544,7 @@ class Transcoder:
             self.stats["in"] += 1
         except OSError:
             return
-        if len(out) >= 12:
+        if self._record_delay and len(out) >= 12:
             ts = struct.unpack_from("!I", out, 4)[0]
             if self._in_first_ts is None:
                 self._in_first_ts = ts
