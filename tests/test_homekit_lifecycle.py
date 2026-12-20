@@ -8,7 +8,9 @@ sink for good, or left ffmpeg running. And three parties can close a session
 """
 import asyncio
 import hashlib
+import json
 import os
+import re
 import socket
 from types import SimpleNamespace
 
@@ -246,6 +248,30 @@ def test_the_gate_never_claims_to_be_locked(monkeypatch):
     assert a._char_lock_target.values == [hk.LOCK_SECURED], "the next tap opens again"
 
 
+def test_a_gate_that_did_not_open_is_never_shown_open(monkeypatch, caplog):
+    """The intercom refused (or the relay is down): the Home app must not show
+    the gate as unlocked, and the next tap must try again."""
+    a = hk.VimarDoorbell.__new__(hk.VimarDoorbell)
+
+    class Char:
+        def __init__(self):
+            self.values = []
+
+        def set_value(self, v):
+            self.values.append(v)
+
+    class Hub:
+        async def async_door(self, **_k):
+            return False, "timeout", 408
+
+    a._hub, a._char_lock_current, a._char_lock_target = Hub(), Char(), Char()
+    monkeypatch.setattr(hk, "GATE_RELOCK_SECONDS", 30)        # never waited on a failure
+    asyncio.run(asyncio.wait_for(a._open_gate(), 2))
+    assert a._char_lock_current.values == [hk.LOCK_UNKNOWN]
+    assert a._char_lock_target.values == [hk.LOCK_SECURED]
+    assert any(r.levelname == "ERROR" and "timeout 408" in r.getMessage() for r in caplog.records)
+
+
 # ─── answering a ring and hanging up (rebased on v1.0.9) ──────────────────────
 
 def _ringing(monkeypatch, a):
@@ -347,6 +373,40 @@ def test_closing_the_last_view_of_an_answered_ring_hangs_up(acc, monkeypatch):
     _open_view(a, gate, info)
     _close(a, info)
     assert a._hub.log == ["opened", "answer", "closed", "hangup"]
+
+
+def test_an_answer_that_fails_can_be_tried_again(acc, monkeypatch, caplog):
+    """The relay refused the 200 OK: the view is not marked answered (closing it
+    must not hang up a ring the Tab can still take), and the next Talk retries."""
+    a, procs, gate = acc
+    _ringing(monkeypatch, a)
+    answer = a._hub.async_answer
+    tries = []
+
+    async def flaky():
+        tries.append(1)
+        if len(tries) == 1:
+            return False, "relay busy"
+        return await answer()
+
+    a._hub.async_answer = flaky
+    asyncio.run(a._answer("Talk"))
+    assert not a._answered and not a._answering
+    assert any(r.levelname == "WARNING" and "relay busy" in r.getMessage() for r in caplog.records)
+    a.sessions = {"s1": {"proc": FakeProc()}}                  # the view is still open
+    asyncio.run(a._answer("Talk"))
+    assert a._answered and len(tries) == 2
+
+
+def test_a_hang_up_that_raises_is_logged(acc, caplog):
+    a, procs, gate = acc
+
+    async def broken():
+        raise ConnectionError("relay gone")
+
+    a._hub.async_hangup = broken
+    asyncio.run(a._hang_up())
+    assert "hanging up failed" in caplog.text
 
 
 def test_closing_a_preview_leaves_the_ring_alone(acc, monkeypatch):
@@ -995,6 +1055,21 @@ def test_unpairing_one_of_two_controllers_keeps_the_code():
     assert changes == [False]
 
 
+def test_a_pairing_resets_the_count_and_hides_the_code(monkeypatch):
+    """Paired: the notification with the code goes away and the wrong codes
+    counted so far do not carry over. A refused pairing changes nothing."""
+    changes = []
+    d = _driver(changed=changes.append)
+    result = {"ok": False}
+    monkeypatch.setattr(hk.AccessoryDriver, "pair", lambda self, *_a: result["ok"])
+    d._pair_failures = 4
+    assert d.pair(b"user", b"key", b"\x01") is False
+    assert changes == [] and d._pair_failures == 4
+    result["ok"] = True
+    assert d.pair(b"user", b"key", b"\x01") is True
+    assert changes == [True] and d._pair_failures == 0
+
+
 def test_ten_wrong_codes_in_a_row_change_the_code():
     """pyhap has no limit on pairing attempts before 5.2, and only a pause from
     5.2 on: the eight digits could be tried one after another."""
@@ -1185,6 +1260,51 @@ def test_a_code_file_that_is_not_an_object_gets_a_new_code(tmp_path, content):
     path.write_text(content)
     pin = hk._load_or_create_pin(str(path))
     assert isinstance(pin, str) and hk._load_or_create_pin(str(path)) == pin
+
+
+@pytest.mark.parametrize("pincode", [5, None, ["123-45-678"], "", "12345678", "123-45-67",
+                                     "abc-de-fgh", "123-45-678\n"],
+                         ids=["number", "null", "list", "empty", "no-dashes", "short",
+                              "letters", "newline"])
+def test_a_code_that_is_not_a_setup_code_gets_a_new_code(tmp_path, pincode):
+    """{"pincode": 5} came back as 5 and crashed on .encode() at
+    setup; a string in another format went to pyhap as the setup code."""
+    path = tmp_path / "x.homekit.pin"
+    path.write_text(json.dumps({"pincode": pincode}))
+    pin = hk._load_or_create_pin(str(path))
+    assert re.fullmatch(r"\d{3}-\d{2}-\d{3}", pin)
+    assert hk._load_or_create_pin(str(path)) == pin, "the new code is saved"
+
+
+def test_a_failed_code_write_leaves_the_old_file_and_no_temp_file(tmp_path, monkeypatch):
+    """The setup code is written to a temporary file and renamed over the old
+    one: a write that fails must leave the old code in place and no stray file
+    holding (part of) the new one."""
+    path = tmp_path / "x.homekit.pin"
+    path.write_text(json.dumps({"pincode": "123-45-678"}))
+
+    def broken_dump(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(hk.json, "dump", broken_dump)
+    with pytest.raises(OSError):
+        hk._save_pin(str(path), "987-65-432")
+    monkeypatch.undo()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["x.homekit.pin"]
+    assert hk._load_or_create_pin(str(path)) == "123-45-678"
+
+
+def test_a_new_code_is_never_a_trivial_one(monkeypatch):
+    """Apple refuses 111-11-111, 123-45-678 and 876-54-321: pairing with one fails."""
+    draws = iter([11111111, 12345678, 87654321, 0, 20481234])
+    monkeypatch.setattr(hk.secrets, "randbelow", lambda _n: next(draws))
+    assert hk._new_pin() == "204-81-234"
+
+
+@pytest.mark.parametrize("value,expected", [(b"\x63", 0x63), (97, 97), (b"", 99), (None, 99), ("x", 99)])
+def test_the_payload_type_from_the_phone(value, expected):
+    """pyhap hands the selected payload type as bytes from the TLV."""
+    assert hk._pt(value, 99) == expected
 
 
 def test_a_code_that_cannot_be_saved_is_logged(tmp_path, caplog):
@@ -1661,3 +1781,211 @@ def test_the_early_re_encoder_starts_from_the_group_in_order(acc, monkeypatch):
     assert not begun_early and tc.feed not in sinks_early, "warmed up, not fed"
     assert tc.begun and tc.begins == 1 and tc.feed in a.sinks
     _close(a, info)
+
+
+# ─── the lock tap, and views closed at each stage of opening ──────────────────
+
+def test_only_an_unlock_tap_sends_the_door_command():
+    """The Home app writes the lock's target state: 'secured' (its own reset,
+    or a tap on an unlocked tile) must never pulse the strike."""
+    a = hk.VimarDoorbell.__new__(hk.VimarDoorbell)
+    opened = []
+
+    async def open_gate():
+        opened.append(1)
+
+    a._tasks, a._open_gate = set(), open_gate
+
+    async def scenario():
+        a._set_lock_target(hk.LOCK_SECURED)
+        assert not a._tasks
+        a._set_lock_target(hk.LOCK_UNSECURED)
+        await asyncio.gather(*a._tasks)
+
+    asyncio.run(scenario())
+    assert opened == [1]
+
+
+def _stop_while_opening(a, gate, info, reached):
+    """Start a view, wait until ``reached`` says it got to the stage under test,
+    then the phone stops it. Neither may take as long as the stage's own wait."""
+    async def scenario():
+        gate["open"].set()
+        start = asyncio.create_task(a.start_stream(info, {}))
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if reached():
+                break
+        assert reached() and not start.done(), "stopped at the stage under test"
+        await asyncio.wait_for(a.stop_stream(info), 2)
+        assert await asyncio.wait_for(start, 2) is True
+        while a._tasks:
+            await asyncio.gather(*a._tasks)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stage", ["call", "video"])
+def test_a_view_closed_while_waiting_gives_up_at_once(acc, monkeypatch, stage):
+    """Backing out while the call connects, or while its video is awaited: no
+    answer, no ffmpeg, and the viewer's place goes back to the hub."""
+    a, procs, gate = acc
+    a._answer_on_open = True
+    monkeypatch.setattr(hk, "CALL_WAIT", 60)
+    monkeypatch.setattr(hk, "VIDEO_WAIT", 60)
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: False)
+    if stage == "call":
+        a._hub.in_call = a._hub.video_active = False
+    info = session()
+    _stop_while_opening(a, gate, info, lambda: "opened" in a._hub.log and (
+        stage == "call" or "call" in info["timeline"]))
+    assert procs == [] and a.sinks == [] and FakeVideo.instances == []
+    assert a._hub.log == ["opened", "closed"], "the viewer is back, nothing answered"
+
+
+def test_a_view_closed_while_waiting_for_the_keyframe_never_sends_video(acc, monkeypatch):
+    a, procs, gate = acc
+    monkeypatch.setattr(hk, "KEYFRAME_WAIT", 60)
+    monkeypatch.setattr(hk.hkm, "gop_has_keyframe", lambda: False)
+
+    async def no_request():
+        return None
+
+    monkeypatch.setattr(hk.sip, "send_keyframe_request", no_request)
+    info = session()
+    _stop_while_opening(a, gate, info, lambda: bool(procs and FakeVideo.instances))
+    assert a.sinks == [] and "video begin" not in info["timeline"]
+    assert FakeVideo.instances[0].stopped == 1
+    assert procs[0].returncode is not None
+
+
+def test_a_view_closed_while_the_re_encoder_waits_for_its_keyframe(transcoding, monkeypatch, acc):
+    a = transcoding
+    _a, procs, gate = acc
+    monkeypatch.setattr(hk, "KEYFRAME_WAIT", 60)
+
+    class NoKeyframeYet(FakeTranscoder):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.gop = type("G", (), {"has_keyframe": False, "packets": []})()
+            self.outputs = []
+
+        def add_sink(self, sink):
+            self.outputs.append(sink)
+
+    monkeypatch.setattr(hk, "Transcoder", NoKeyframeYet)
+    info = session()
+    _stop_while_opening(a, gate, info, lambda: "transcoder" in info["timeline"] and bool(procs))
+    assert FakeTranscoder.instances[0].outputs == [], "the closed view is not attached"
+    assert "video begin" not in info["timeline"]
+    assert procs[0].returncode is not None
+
+
+def test_a_call_without_video_sends_the_phone_a_black_picture(acc, monkeypatch):
+    """The indoor monitor calling: without a picture the Home app keeps
+    spinning. The view's ffmpeg draws it, encrypted with the phone's video key,
+    from the video port the phone was told."""
+    a, procs, gate = acc
+    cmds = []
+
+    async def spawn(*args, **_kw):
+        cmds.append(args)
+        procs.append(FakeProc())
+        return procs[-1]
+
+    monkeypatch.setattr(hk.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: False)
+    monkeypatch.setattr(hk, "VIDEO_WAIT", 0)
+    info = session()
+    v_sock = info["v_sock"]
+    _open_view(a, gate, info)
+    args = cmds[0]
+    assert "color=c=black:s=320x240:r=5" in args
+    out = next(x for x in args if x.startswith("srtp://"))
+    assert out.startswith("srtp://10.0.0.5:5000?") and "localrtpport=1" in out
+    assert args[args.index("-srtp_out_params") + 1] == info["v_srtp_key"]
+    assert closed(v_sock), "the port is ffmpeg's to take"
+    assert FakeVideo.instances == [] and a.sinks == []
+    _close(a, info)
+
+
+def test_another_view_still_opening_keeps_the_answered_call(acc):
+    """A second phone opening the view is not among the hub's viewers yet:
+    closing the first one must not hang up under it."""
+    a, _procs, _gate = acc
+    other = {"id": "s2", "starting": True}
+    a.sessions, a._answered = {"s2": other}, True
+
+    async def scenario():
+        await a._hang_up_if_last()
+        assert not a._tasks and a._answered
+        other["stopping"] = True
+        await a._hang_up_if_last()
+        await asyncio.gather(*a._tasks)
+
+    asyncio.run(scenario())
+    assert a._hub.log == ["hangup"]
+
+
+@pytest.mark.parametrize("closed_meanwhile", [False, True])
+def test_a_ring_warms_the_re_encoder_when_its_video_arrives(transcoding, monkeypatch,
+                                                           closed_meanwhile):
+    a = transcoding
+    video = {"in": False}
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: video["in"])
+
+    async def scenario():
+        warming = asyncio.create_task(a._prewarm())
+        await asyncio.sleep(0.12)
+        assert FakeTranscoder.instances == [], "nothing to encode yet"
+        a._closed = closed_meanwhile
+        video["in"] = True
+        await asyncio.wait_for(warming, 2)
+
+    asyncio.run(scenario())
+    assert len(FakeTranscoder.instances) == (0 if closed_meanwhile else 1)
+
+
+def test_pairing_without_a_qr_still_keeps_the_code_out_of_the_notification(
+        tmp_path, notes, caplog, monkeypatch):
+    """The QR library failing must not stop the pairing: the code stays on the
+    options page, and the notification (Italian here) still does not carry it."""
+    monkeypatch.setattr(hk, "web", type("W", (), {"Response": Response}))
+    hass = FakeHass(tmp_path)
+    hass.config.language = "it"
+
+    class NoQR:
+        def xhm_uri(self):
+            raise ValueError("no setup id")
+
+    hk._show_pairing(hass, "e1", NoQR(), "123-45-678")
+    info = hass.data[hk.HOMEKIT_DATA]["pairing"]["e1"]
+    assert info["pin"] == "123-45-678" and info["svg"] is None
+    (title, text), = notes.shown.values()
+    assert title.startswith("Citofono") and "123-45-678" not in title + text
+    assert any("QR not generated" in r.getMessage() for r in caplog.records)
+    view = hk._PairingQRView(hass)
+    assert asyncio.run(view.get(Req(_user(True), info["token"]))).status == 404
+
+
+def test_being_paired_removes_the_code_and_the_notification(tmp_path, notes):
+    hass = FakeHass(tmp_path)
+    hk._show_pairing(hass, "e1", QRAcc(), "123-45-678")
+    changed = hk._pairing_callback(hass, {"entry_id": "e1"}, str(tmp_path / "x.pin"))
+    changed(True)
+    assert notes.shown == {} and notes.dismissed
+    assert hass.data[hk.HOMEKIT_DATA]["pairing"] == {}
+
+
+def test_a_failed_start_is_reported_even_if_stopping_fails_too(setup_rig, monkeypatch):
+    """The reason HomeKit did not start is the first error, not the cleanup's."""
+    hass, hub, entry, Driver, _order = setup_rig
+    Driver.fail_start = True
+
+    async def broken_stop(_self):
+        raise RuntimeError("never started")
+
+    monkeypatch.setattr(Driver, "async_stop", broken_stop)
+    with pytest.raises(OSError, match="port in use"):
+        asyncio.run(hk.async_setup_homekit(hass, entry, hub))
+    assert hub.rings == [] and hub.ends == []

@@ -33,6 +33,7 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import struct
@@ -1153,8 +1154,11 @@ def _load_or_create_pin(path: str) -> str:
     try:
         with open(path, encoding="utf-8") as f:
             pin = json.load(f)["pincode"]
-        os.chmod(path, 0o600)
-        return pin
+        # A code that is not in the format _new_pin writes counts as a broken
+        # file: pyhap would get it as the setup code (or .encode() would fail).
+        if isinstance(pin, str) and re.fullmatch(r"\d{3}-\d{2}-\d{3}", pin, re.ASCII):
+            os.chmod(path, 0o600)
+            return pin
     # TypeError: JSON that is not an object; RecursionError: nested too deep
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         pass

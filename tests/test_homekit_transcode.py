@@ -236,3 +236,152 @@ def test_the_frame_delay_matches_the_panels_irregular_timestamps(monkeypatch):
     assert [round(d * 1000) for d in t.frame_delays] == [300] * 5
     t._from_encoder(pkt(9 + 40 * 6000, marker=True), ("127.0.0.1", 1))   # nothing near: no sample
     assert len(t.frame_delays) == 5
+
+
+def _start(monkeypatch, sps, pps, bound=lambda _port: True, proc=None):
+    """Start a transcoder with a fake ffmpeg; returns (started, SDP text, ffmpeg)."""
+    import asyncio
+
+    seen = {}
+    proc = proc or FakeSdpFfmpeg()
+
+    async def spawn(*args, **_kw):
+        with open(args[args.index("-i") + 1]) as f:
+            seen["sdp"] = f.read()
+        return proc
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", bound)
+    monkeypatch.setattr(tc, "BIND_TIMEOUT", 0.2)
+
+    async def scenario():
+        t = tc.Transcoder(sps, pps)
+        started = await t.start(lambda: ([], []))
+        await t.stop()
+        return started
+
+    return asyncio.run(scenario()), seen["sdp"], proc
+
+
+def test_the_sdp_declares_the_frame_rate_and_the_panels_parameter_sets(monkeypatch):
+    """Without a=framerate ffmpeg assumed 90000 fps and spread 300 kbit over
+    them (a grey blur, 26 September). With the panel's SPS/PPS in the SDP the
+    decoder starts at the first keyframe, not at the next in-band SPS."""
+    import base64
+    sps, pps = b"\x67\x42\x00\x1e", b"\x68\xce\x3c\x80"
+    started, sdp, _ = _start(monkeypatch, sps, pps)
+    lines = [line.strip() for line in sdp.splitlines()]
+    assert started
+    assert f"a=framerate:{tc.PANEL_FPS}" in lines
+    assert ("a=fmtp:96 packetization-mode=1;sprop-parameter-sets="
+            f"{base64.b64encode(sps).decode()},{base64.b64encode(pps).decode()}") in lines
+    _, sdp, _ = _start(monkeypatch, None, pps)       # half a pair: none at all
+    assert "a=fmtp:96 packetization-mode=1" in [line.strip() for line in sdp.splitlines()]
+
+
+def test_an_ffmpeg_that_exits_before_it_listens_is_not_started(monkeypatch):
+    gone = FakeSdpFfmpeg()
+    gone.returncode = 1
+    started, _sdp, _ = _start(monkeypatch, None, None, bound=lambda _port: False, proc=gone)
+    assert started is False
+
+
+def test_an_ffmpeg_that_never_listens_is_not_started(monkeypatch):
+    class Silent(FakeSdpFfmpeg):
+        pass
+
+    proc = Silent()
+    started, _sdp, _ = _start(monkeypatch, None, None, bound=lambda _port: False, proc=proc)
+    # It waited BIND_TIMEOUT, still running but deaf: started anyway, the
+    # group goes out and the first keyframe may be lost, but the view goes on.
+    assert started is True
+
+
+def _pictures(stream: bytes, chunk: int = 5000):
+    import asyncio
+
+    async def scenario():
+        reader = asyncio.StreamReader(limit=1 << 22)
+        for i in range(0, len(stream), chunk):
+            reader.feed_data(stream[i:i + chunk])
+        reader.feed_eof()
+        t = tc.Transcoder(None, None)
+        await asyncio.wait_for(t._read_pictures(reader), 5)
+        t._feed.close()
+        return t.last_jpeg
+    return asyncio.run(scenario())
+
+
+def test_a_picture_that_never_ends_is_dropped_and_the_next_one_kept():
+    """A JPEG start with no end marker within JPEG_MAX is not a picture: kept,
+    the buffer would grow with every read for the whole call."""
+    good = b"\xff\xd8" + b"ok" + b"\xff\xd9"
+    broken = b"\xff\xd8" + b"\x00" * (tc.JPEG_MAX + 70000)    # past JPEG_MAX a read earlier
+    assert _pictures(broken + good, chunk=65536) == good
+    assert _pictures(b"no picture here at all") is None
+
+
+def test_a_failed_pipe_read_ends_the_reader_quietly(caplog):
+    import asyncio
+    import logging
+
+    class Broken:
+        async def read(self, _n):
+            raise ConnectionResetError("pipe")
+
+    caplog.set_level(logging.DEBUG, logger=tc.__name__)
+    t = tc.Transcoder(None, None)
+    asyncio.run(t._read_pictures(Broken()))
+    t._feed.close()
+    assert "read failed" in caplog.text and t.last_jpeg is None
+
+
+def test_a_sink_that_raises_does_not_starve_the_others(caplog):
+    t = tc.Transcoder(None, None)
+    got = []
+
+    def broken(_p):
+        raise RuntimeError("phone gone")
+
+    t.add_sink(broken)
+    t.add_sink(got.append)
+    pkt = rtp(b"\x41" + b"\x00" * 10)
+    t._from_encoder(pkt, ("127.0.0.1", 40000))
+    t.remove_sink(broken)
+    t.remove_sink(broken)                       # already gone
+    t._from_encoder(pkt, ("127.0.0.1", 40000))
+    t._from_encoder(b"\x80\x60", ("127.0.0.1", 40000))                   # too short
+    t._from_encoder(bytes([0x81, 200]) + bytes(26), ("127.0.0.1", 40000))   # RTCP
+    t._feed.close()
+    assert got == [pkt, pkt] and t.stats["out"] == 2
+    assert "Forwarding the transcoded video failed" in caplog.text
+
+
+def test_a_packet_the_socket_refuses_is_not_counted_and_the_frame_memory_is_capped():
+    import struct as st
+
+    class Feed:
+        refuse = True
+
+        def sendto(self, *_a):
+            if self.refuse:
+                raise OSError("buffer full")
+
+        def close(self):
+            pass
+
+    t = tc.Transcoder(None, None)
+    t._feed.close()
+    t._feed = Feed()
+    t._send(rtp(b"\x41"))
+    assert t.stats["in"] == 0 and not t._in_at
+    t._feed.refuse = False
+    for n in range(tc.FRAME_DELAY_KEEP + 50):
+        t._send(st.pack("!BBHII", 0x80, 96, n, n * 6000, 1) + b"\x41")
+    assert t.stats["in"] == tc.FRAME_DELAY_KEEP + 50
+    assert len(t._in_at) == tc.FRAME_DELAY_KEEP
+    assert min(t._in_at) == 50 * 6000, "the oldest frames are forgotten first"
+
+
+def test_nal_types_of_a_packet_with_no_payload():
+    assert tc._nal_types(rtp(b"")) == []

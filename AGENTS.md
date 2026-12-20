@@ -81,7 +81,7 @@ python -m pytest tests -m browser          # the card in Chromium/WebKit (needs 
 .claude/skills/card-browser-tests/run.sh   # the same, in a disposable Playwright container
 ```
 
-`live`, `media`, `browser` and `docker` are excluded by default (`addopts` in `pyproject.toml`). Missing
+`live`, `media`, `browser`, `slow` and `docker` are excluded by default (`addopts` in `pyproject.toml`). Missing
 tools make `media`/`browser` tests skip. `live` needs the real intercom: see the safety rules.
 
 ### Coverage rule (mandatory, enforced in CI)

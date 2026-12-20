@@ -111,6 +111,23 @@ def test_lista_clip_solo_se_chiuso_e_versione_della_foto(tmp_path):
     assert r["clip"] == clip and r["photo_v"] > v1
 
 
+def test_a_photo_removed_while_listing_is_left_out(tmp_path, monkeypatch):
+    """The photo goes away between the check (ring_photo_path) and the reading of its
+    date: FileNotFoundError came out and the /rings view answered 500."""
+    photo = "squillo_20260927_101500.jpg"
+    (tmp_path / photo).write_bytes(b"jpg")
+    rl.update_ring_log(str(tmp_path), lambda r: r.append({"time": "a", "photo": photo}))
+    real = rl.ring_photo_path
+
+    def checked_then_removed(folder, name):
+        path = real(folder, name)
+        os.remove(path)
+        return path
+
+    monkeypatch.setattr(rl, "ring_photo_path", checked_then_removed)
+    assert rl.recent_rings(str(tmp_path), 10) == [{"time": "a", "photo": None}]
+
+
 def test_squillo_registrato_poi_risposto(tmp_path, monkeypatch):
     monkeypatch.setattr(R, "SNAPSHOT_DIR", str(tmp_path))
     monkeypatch.setattr(R, "AWAY_MESSAGE_FILE", "")
@@ -201,6 +218,17 @@ def test_a_symlink_as_the_last_photo_is_not_served(tmp_path):
     assert rl.read_last_photo(str(folder / rl.LAST_PHOTO), None) is None
     (tmp_path / "real.jpg").write_bytes(b"jpg")
     assert rl.read_last_photo(str(tmp_path / "real.jpg"), None) == b"jpg"
+
+
+def test_only_a_regular_file_is_served_as_the_last_photo(tmp_path):
+    """The symlink test above is skipped where symlinks need privileges
+    (Windows): a folder at the photo's name takes the same branch anywhere."""
+    folder = tmp_path / "foto"
+    (folder / rl.LAST_PHOTO).mkdir(parents=True)
+    assert rl.read_last_photo(None, str(folder)) is None
+    (tmp_path / "squillo.jpg").write_bytes(b"jpg")
+    assert rl.read_last_photo(str(folder / rl.LAST_PHOTO), str(folder)) is None
+    assert rl.read_last_photo(str(tmp_path / "squillo.jpg"), str(folder)) == b"jpg"
 
 
 def test_a_hard_link_in_the_folder_is_not_served(tmp_path):

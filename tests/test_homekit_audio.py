@@ -269,10 +269,10 @@ class TestABrokenVoiceDecoder:
         bridge = audio.AudioBridge(ours, ("127.0.0.1", 9), KEY, 16000, lambda _pcm: None)
         loop.run_until_complete(bridge.start())
 
-        async def voice_for(seconds):
+        async def voice_for(seconds, until=None):
             end = loop.time() + seconds
             n = 0
-            while loop.time() < end:
+            while loop.time() < end and not (until and until()):
                 bridge._deliver_voice(rtp(n, n * 960))
                 n += 1
                 await asyncio.sleep(0.02)
@@ -286,11 +286,23 @@ class TestABrokenVoiceDecoder:
             return FakeVoiceFfmpeg()
 
         loop, bridge, voice_for = self._talk(monkeypatch, spawn)
+        started, launch = [], bridge._launch_talk_decoder
+
+        async def timed_launch():
+            started.append(loop.time())
+            return await launch()
+
+        bridge._launch_talk_decoder = timed_launch
         try:
-            loop.run_until_complete(voice_for(0.12))
-            # 0.12 s at one launch per 0.05 s: three at most, not six.
-            assert 1 <= len(launches) <= 3
-            loop.run_until_complete(voice_for(0.6))
+            # A loaded machine launches later than the clock says (0.12 s once
+            # gave no launch at all): wait for the failures, not the clock.
+            loop.run_until_complete(voice_for(
+                10, until=lambda: bridge._talk_failures >= audio.TALK_MAX_FAILURES))
+            # One launch per 0.05 s, not one per voice packet (every 0.02 s).
+            # 0.03 leaves room for the Windows clock's 15 ms steps.
+            gaps = [b - a for a, b in zip(started, started[1:], strict=False)]
+            assert gaps and min(gaps) >= 0.03, gaps
+            loop.run_until_complete(voice_for(0.3))
             assert len(launches) == audio.TALK_MAX_FAILURES, "then it stops trying"
             assert "failed to start" in caplog.text
             assert len(bridge._tasks) <= 2, "finished tasks are not kept"
@@ -306,7 +318,8 @@ class TestABrokenVoiceDecoder:
         errors = []
         loop.set_exception_handler(lambda _loop, ctx: errors.append(ctx))
         try:
-            loop.run_until_complete(voice_for(0.4))
+            loop.run_until_complete(voice_for(
+                10, until=lambda: bridge._talk_failures >= audio.TALK_MAX_FAILURES))
             assert bridge._talk_failures == audio.TALK_MAX_FAILURES
         finally:
             loop.run_until_complete(bridge.stop())
@@ -316,23 +329,29 @@ class TestABrokenVoiceDecoder:
     def test_the_decoder_listens_on_loopback_only_from_a_private_sdp(self, monkeypatch, assert_private_mode):
         """ffmpeg 8.1 bound the RTCP port of an SDP input on 0.0.0.0."""
         launches = []
+        held = {}
 
         async def spawn(*args, **_kw):
             path = args[args.index("-i") + 1]
             with open(path) as f:
-                launches.append((args, f.read(), os.stat(path).st_mode & 0o777))
+                # The port the bridge will send the voice to, for THIS launch: the
+                # fake exits at once, and a relaunch may already have picked the
+                # next port by the time the test looks.
+                launches.append((args, f.read(), os.stat(path).st_mode & 0o777,
+                                 held["bridge"]._talk_port))
             return FakeVoiceFfmpeg()
 
         loop, bridge, voice_for = self._talk(monkeypatch, spawn)
+        held["bridge"] = bridge
         try:
-            loop.run_until_complete(voice_for(0.05))
-            args, sdp, mode = launches[-1]
+            loop.run_until_complete(voice_for(10, until=lambda: bool(launches)))
+            args, sdp, mode, port = launches[-1]
             i = args.index("-i")
             assert args[i - 2:i] == ("-localaddr", "127.0.0.1")
             path = args[i + 1]
-            assert path != f"/tmp/vimar_intercom_talk_{bridge._talk_port}.sdp", "not guessable"
+            assert path != f"/tmp/vimar_intercom_talk_{port}.sdp", "not guessable"
             assert_private_mode(mode)
-            assert f"m=audio {bridge._talk_port} " in sdp
+            assert f"m=audio {port} " in sdp
         finally:
             loop.run_until_complete(bridge.stop())
             loop.close()
@@ -514,6 +533,31 @@ class TestPortPairs:
             t.join(5)
         assert len(got) == 2 and len(set(got)) == 2, got
 
+    def test_a_pair_whose_rtcp_port_is_taken_is_not_offered(self, monkeypatch):
+        """An even port that is free is not enough: ffmpeg also binds port + 1."""
+        first = audio.free_udp_port()
+        audio._RESERVED.pop(first)
+        real, suggested = audio._ephemeral_port, []
+
+        def suggest():
+            suggested.append(1)
+            return first if len(suggested) == 1 else real()
+
+        monkeypatch.setattr(audio, "_ephemeral_port", suggest)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy:
+            busy.bind(("127.0.0.1", first + 1))
+            assert audio.free_udp_port() != first
+        assert len(suggested) >= 2 and first not in audio._RESERVED
+
+    def test_no_free_pair_is_an_error_not_a_busy_port(self, monkeypatch):
+        port = audio.free_udp_port()
+        audio._RESERVED.pop(port)
+        monkeypatch.setattr(audio, "_ephemeral_port", lambda: port)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy:
+            busy.bind(("127.0.0.1", port))
+            with pytest.raises(OSError, match="no free UDP port pair"):
+                audio.free_udp_port()
+
     def test_a_reservation_expires(self, monkeypatch):
         # A clock of our own: on Windows time.monotonic() moves in steps of about
         # 15 ms, so after a 10 ms sleep the reservation was often still "now" and
@@ -524,3 +568,389 @@ class TestPortPairs:
         monkeypatch.setattr(audio, "_ephemeral_port", lambda: first)
         clock[0] += audio.RESERVE_SECONDS + 0.001
         assert audio.free_udp_port() == first
+
+
+class TestALongView:
+    """The scaler counts from a base. Past 2^31 ticks from it (12 h at 48 kHz) the
+    signed difference would turn negative and the clock jump back half a day:
+    the base moves along at 2^30."""
+
+    @pytest.mark.parametrize("num,den", [(16000, 48000), (48000, 16000), (24000, 48000)])
+    def test_the_clock_stays_continuous_over_many_hours(self, num, den):
+        scale = audio.TimestampScaler(num, den)
+        step = 1 << 28                      # ~1.5 h at 48 kHz per packet
+        outs = [struct.unpack_from("!I", scale(rtp(n, (n * step) & 0xFFFFFFFF)), 4)[0]
+                for n in range(40)]         # the input wraps two and a half times
+        want = step * num / den
+        for a, b in zip(outs, outs[1:], strict=False):
+            assert abs(((b - a) & 0xFFFFFFFF) - want) <= 1, (num, den, outs)
+
+
+class _ListeningDecoder:
+    """A voice decoder that starts listening on the SDP's port, like ffmpeg, and
+    exits when told to."""
+
+    def __init__(self, port: int) -> None:
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.settimeout(2)
+        self.returncode = None
+        self.stdout = self.stderr = None
+        self._exited = asyncio.Event()
+
+    def exit(self) -> None:
+        self.returncode = 0
+        self._exited.set()
+
+    def kill(self) -> None:
+        self.exit()
+
+    async def wait(self):
+        await self._exited.wait()
+        return self.returncode
+
+
+class TestAVoiceDecoderThatStarts:
+    def test_held_words_reach_it_and_its_exit_is_noticed(self, monkeypatch):
+        """The real start path: ffmpeg listens, gets the held-back packets, the
+        failure count resets; when it exits after the silence the bridge knows."""
+        decoders: list[_ListeningDecoder] = []
+
+        async def spawn(*args, **_kw):
+            with open(args[args.index("-i") + 1]) as f:
+                port = int(f.read().split("m=audio ")[1].split()[0])
+            decoders.append(_ListeningDecoder(port))
+            return decoders[-1]
+
+        monkeypatch.setattr(audio.asyncio, "create_subprocess_exec", spawn)
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            await bridge.start()
+            bridge._talk_failures = 2                  # earlier failed starts
+            try:
+                for n in range(3):
+                    bridge._deliver_voice(rtp(n, n * 960, payload=bytes([n]) * 8))
+                for _ in range(100):
+                    if bridge._talk_ready:
+                        break
+                    await asyncio.sleep(0.01)
+                assert bridge._talk_ready and len(decoders) == 1
+                assert bridge._talk_failures == 0
+                await asyncio.sleep(0.05)              # the proactor sends on the loop
+                got =[decoders[0].sock.recvfrom(2048)[0][-1] for _ in range(3)]
+                assert got == [0, 1, 2]
+                bridge._deliver_voice(rtp(3, 3 * 960, payload=b"dopo"))
+                await asyncio.sleep(0.05)              # the proactor sends on the loop
+                assert decoders[0].sock.recvfrom(2048)[0].endswith(b"dopo")
+                decoders[0].exit()                     # ten seconds of silence
+                await asyncio.sleep(0.05)
+                assert not bridge._talk_ready and bridge._talk_proc is None
+            finally:
+                await bridge.stop()
+                for d in decoders:
+                    d.sock.close()
+
+        asyncio.run(scenario())
+
+    def test_a_decoder_that_never_listens_is_a_failed_start(self, monkeypatch):
+        class Deaf(_ListeningDecoder):
+            def __init__(self):
+                self.returncode = None
+                self.stdout = self.stderr = None
+                self._exited = asyncio.Event()
+
+        deaf = []
+
+        async def spawn(*_a, **_kw):
+            deaf.append(Deaf())
+            deaf[-1].exit()                            # gone before binding
+            return deaf[-1]
+
+        monkeypatch.setattr(audio.asyncio, "create_subprocess_exec", spawn)
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            await bridge.start()
+            try:
+                bridge._deliver_voice(rtp(1, 0))
+                for _ in range(500):
+                    if bridge._talk_failures:
+                        break
+                    await asyncio.sleep(0.01)
+                assert not bridge._talk_ready and bridge._talk_failures == 1
+            finally:
+                await bridge.stop()
+
+        asyncio.run(scenario())
+
+
+class TestAVoiceDecoderSlowToListen:
+    def test_the_words_are_held_until_its_port_is_open(self, monkeypatch):
+        """Sent before ffmpeg has bound its port they are lost (a loaded HA host
+        takes a while to start it): they wait, and the decoder is not ready."""
+        listening = {"now": False}
+        monkeypatch.setattr(audio, "port_bound", lambda _port: listening["now"])
+        procs = []
+
+        async def spawn(*_a, **_kw):
+            procs.append(_ListeningDecoder(0))
+            return procs[-1]
+
+        monkeypatch.setattr(audio.asyncio, "create_subprocess_exec", spawn)
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            await bridge.start()
+            try:
+                bridge._deliver_voice(rtp(1, 0))
+                for _ in range(500):
+                    if procs:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.1)
+                assert procs and not bridge._talk_ready
+                bridge._deliver_voice(rtp(2, 960))
+                assert len(bridge._talk_pending) == 2 and len(procs) == 1
+                listening["now"] = True
+                for _ in range(100):
+                    if bridge._talk_ready:
+                        break
+                    await asyncio.sleep(0.01)
+                assert bridge._talk_ready and not bridge._talk_pending
+            finally:
+                await bridge.stop()
+                for p in procs:
+                    p.sock.close()
+
+        asyncio.run(scenario())
+
+
+class TestEndOfTheStream:
+    def test_the_bye_is_srtcp_the_phone_can_read(self, bridge_rig):
+        loop, bridge, phone, _ours, _talk, pump = bridge_rig
+        bridge.send_bye()                              # no SSRC yet: nothing to say
+        enc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        enc.sendto(rtp(1, 0, ssrc=0xCAFE), ("127.0.0.1", bridge.encoder_port))
+        pump()
+        phone.recvfrom(2048)                           # the audio packet
+        bridge.send_bye()
+        pump()
+        plain = srtp.SRTCPContext(KEY).unprotect(phone.recvfrom(2048)[0])
+        assert plain == struct.pack("!BBHI", 0x81, 203, 1, 0xCAFE)
+        enc.close()
+
+    def test_short_packets_and_rtcp_from_the_encoder_are_dropped(self, bridge_rig):
+        loop, bridge, phone, _ours, _talk, pump = bridge_rig
+        enc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        enc.sendto(b"\x80\x6e\x00", ("127.0.0.1", bridge.encoder_port))
+        enc.sendto(bytes([0x81, 200]) + bytes(26), ("127.0.0.1", bridge.encoder_port))
+        pump()
+        assert bridge.stats["to_phone"] == 0 and bridge._ssrc is None
+        enc.close()
+
+
+class TestCallbacksThatFail:
+    def test_a_first_audio_callback_that_raises_does_not_stop_the_audio(self, bridge_rig, caplog):
+        loop, bridge, phone, _ours, _talk, pump = bridge_rig
+
+        def broken():
+            raise RuntimeError("timeline")
+
+        bridge.on_first_audio = broken
+        enc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for seq in range(2):
+            enc.sendto(rtp(seq, seq * 960), ("127.0.0.1", bridge.encoder_port))
+        pump()
+        assert bridge.stats["to_phone"] == 2
+        assert "first-audio callback failed" in caplog.text
+        enc.close()
+
+    def test_a_first_voice_callback_that_raises_fires_once(self, caplog):
+        calls = []
+
+        def broken():
+            calls.append(1)
+            raise RuntimeError("answer")
+
+        b = audio.AudioBridge.__new__(audio.AudioBridge)
+        b._on_first_voice, b._voice_fired, b._loud_ms = broken, False, 0
+        loud = struct.pack("<160h", *([5000, -5000] * 80))
+        for _ in range(100):
+            b._note_voice(loud)
+        assert calls == [1]
+        assert "first-voice callback failed" in caplog.text
+
+    def test_an_error_forwarding_the_pcm_is_logged_not_raised(self, caplog):
+        class Stdout:
+            async def read(self, _n):
+                return b"\x00" * 640
+
+        b = audio.AudioBridge.__new__(audio.AudioBridge)
+        b._talk_proc = types.SimpleNamespace(stdout=Stdout())
+        b._on_first_voice, b._voice_fired, b._loud_ms = None, False, 0
+        b.stats = {"pcm_frames": 0}
+
+        def broken(_frame):
+            raise OSError("intercom socket closed")
+
+        b._on_pcm = broken
+        asyncio.run(b._pump_pcm())
+        assert "error forwarding the voice" in caplog.text
+
+
+def _plain_logger(monkeypatch, caplog, name):
+    """Once a test has run log_buffer.install(), the package logger stops
+    propagating and forwards redacted copies, sometimes twice: the records are
+    read from a logger of our own instead."""
+    import logging
+    log = logging.getLogger(name)
+    monkeypatch.setattr(audio, "_LOGGER", log)
+    caplog.set_level(logging.DEBUG, logger=name)
+    return log
+
+
+class TestDecryptFailuresInTheLog:
+    def test_warned_at_the_first_and_the_fiftieth_only(self, caplog, monkeypatch):
+        _plain_logger(monkeypatch, caplog, "test_homekit_audio_decrypt")
+        b = audio.AudioBridge(socket.socket(socket.AF_INET, socket.SOCK_DGRAM),
+                              ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+        try:
+            other = srtp.SRTPContext(base64.b64encode(os.urandom(30)).decode())
+            for n in range(60):
+                b._from_phone(other.protect(rtp(n, n * 320)), ("127.0.0.1", 9))
+        finally:
+            b._phone_sock.close()
+        assert b.stats["auth_fail"] == 60
+        warnings = [r for r in caplog.records if "fails to decrypt" in r.getMessage()]
+        assert [r.args[0] for r in warnings] == [1, 50]
+
+
+class _Stderr:
+    def __init__(self, lines):
+        self._lines = [line.encode() + b"\n" for line in lines]
+
+    async def readline(self):
+        return self._lines.pop(0) if self._lines else b""
+
+
+class TestFfmpegMessages:
+    """What ffmpeg prints goes to the log at DEBUG, except real failures."""
+
+    @pytest.fixture(autouse=True)
+    def _own_logger(self, monkeypatch, caplog):
+        _plain_logger(monkeypatch, caplog, "test_homekit_audio_ffmpeg")
+
+    @staticmethod
+    def levels(caplog, lines, **flags):
+        caplog.clear()
+        proc = types.SimpleNamespace(stderr=_Stderr(lines))
+        asyncio.run(audio.log_stderr(proc, "ffmpeg test", **flags))
+        return [(r.levelname, r.getMessage().split(": ", 1)[1]) for r in caplog.records]
+
+    def test_a_failure_is_a_warning_and_chatter_is_debug(self, caplog):
+        assert self.levels(caplog, ["Input #0, sdp", "Error opening input: bad", "Unable to bind"]) == [
+            ("DEBUG", "Input #0, sdp"), ("WARNING", "Error opening input: bad"),
+            ("WARNING", "Unable to bind")]
+
+    def test_after_our_stop_request_nothing_is_a_failure(self, caplog):
+        assert self.levels(caplog, ["Error before", "Immediate exit requested",
+                                    "Error writing trailer"]) == [
+            ("WARNING", "Error before"), ("DEBUG", "Immediate exit requested"),
+            ("DEBUG", "Error writing trailer")]
+
+    def test_concealment_is_normal_only_when_asked(self, caplog):
+        line = "[h264] error while decoding MB 3 4"
+        assert self.levels(caplog, [line]) == [("WARNING", line)]
+        assert self.levels(caplog, [line], concealment_is_normal=True) == [("DEBUG", line)]
+
+    def test_a_timeout_is_normal_only_for_the_voice_decoder(self, caplog):
+        line = "udp: Operation timed out: error"
+        assert self.levels(caplog, [line]) == [("WARNING", line)]
+        assert self.levels(caplog, [line], timeout_is_normal=True) == [("DEBUG", line)]
+
+    def test_no_stderr_is_nothing_to_read(self):
+        asyncio.run(audio.log_stderr(types.SimpleNamespace(stderr=None), "x"))
+
+
+class _Stubborn:
+    """An ffmpeg that ignores the first `deaf_to` termination requests."""
+
+    def __init__(self, deaf_to: int, gone: bool = False) -> None:
+        self.calls: list[str] = []
+        self.returncode = None
+        self._deaf_to, self._gone = deaf_to, gone
+        self._exited: asyncio.Event | None = None
+
+    def _signal(self, name):
+        self.calls.append(name)
+        if self._gone:
+            raise ProcessLookupError
+        if name == "kill" or self.calls.count("terminate") > self._deaf_to:
+            self.returncode = -9 if name == "kill" else -15
+            self._exited.set()
+
+    def terminate(self):
+        self._signal("terminate")
+
+    def kill(self):
+        self._signal("kill")
+
+    async def wait(self):
+        await self._exited.wait()
+        return self.returncode
+
+
+class TestStoppingFfmpeg:
+    """One SIGTERM, a short wait, a second SIGTERM (ffmpeg in the UDP poll wants
+    two), then SIGKILL."""
+
+    @staticmethod
+    def stop(proc):
+        async def run():
+            if proc is not None and hasattr(proc, "_exited"):
+                proc._exited = asyncio.Event()
+            await audio.stop_ffmpeg(proc)
+        asyncio.run(run())
+
+    def test_one_terminate_is_enough_when_it_listens(self):
+        p = _Stubborn(0)
+        self.stop(p)
+        assert p.calls == ["terminate"] and p.returncode == -15
+
+    def test_a_second_terminate_for_one_stuck_in_the_poll(self):
+        p = _Stubborn(1)
+        self.stop(p)
+        assert p.calls == ["terminate", "terminate"] and p.returncode == -15
+
+    def test_kill_when_it_ignores_both(self):
+        p = _Stubborn(99)
+        self.stop(p)
+        assert p.calls == ["terminate", "terminate", "kill"] and p.returncode == -9
+
+    def test_one_already_gone_is_left_alone(self):
+        p = _Stubborn(0, gone=True)
+        self.stop(p)
+        assert p.calls == ["terminate"]
+        done = _Stubborn(0)
+        done.returncode = 0
+        self.stop(done)
+        assert done.calls == []
+        self.stop(None)
+
+
+def test_port_bound_sees_a_taken_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        assert audio.port_bound(s.getsockname()[1])
+    port = audio.free_udp_port()
+    assert not audio.port_bound(port)
