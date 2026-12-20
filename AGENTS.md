@@ -142,6 +142,26 @@ it is not obvious, a comment with the reason.
 - Credentials, digest responses, tokens and SRTP keys stay masked in logs. If you add a new
   secret-bearing field, extend `log_redact.py` and its tests.
 
+## Dual-transport rule (cloud TLS vs. local UDP — non-cloud)
+
+This integration runs in production **both with Vimar's cloud (TLS relay)** and
+**without Vimar's cloud (local UDP directly to the intercom)**. Both modes are
+first-class and must keep working.
+
+- **Never break local UDP when fixing cloud TLS, and never break cloud TLS when
+  fixing local UDP.** Every change touching SIP, SDP, media, ring preview,
+  keepalive, hang-up, or config/options flows must preserve both modes.
+- **Duplicate or separate code paths per transport when behaviours diverge.**
+  Do not force cloud and local UDP through fragile shared conditionals that
+  degrade one mode to help the other. Clear, separate branches or duplicated
+  helpers keyed on `R.USE_LOCAL_UDP` are explicitly preferred whenever the two
+  transports differ (for example: UDP retransmission timers, local
+  `LOCAL_UDP_SETTLE` retries, LAN-only remote media checks, early-media
+  keyframe `INFO`, and cloud `407` auth / packet loss / `b=AS:256` quirks).
+- Verify local UDP tests (`tests/test_e2e_sip.py`, `tests/test_early_media.py`,
+  `tests/test_hub_local_udp*.py`) alongside cloud and HomeKit tests on every
+  change.
+
 ## Hardware facts that bite
 
 Details and measurements in `docs/HARDWARE.md`.
