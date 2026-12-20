@@ -644,3 +644,82 @@ def test_begin_compresses_mid_gop_backlog_and_keeps_live_timestamps_continuous()
     assert t2._compress_backlog([], mixed) == ([], mixed, None)
     tiny_span = [mk(1, 90000), mk(2, 90100), mk(3, 90200)]
     assert t2._compress_backlog([], tiny_span) == ([], tiny_span, None)
+
+
+def test_transcoder_reanchors_same_ssrc_clock_jump_and_drops_old_straggler(monkeypatch, caplog):
+    """When a panel switches encoder mid-call on the same SSRC (40517 answering
+    a ring: 720x576@25fps -> 320x240@15fps with a ~20 s RTP clock jump or reset
+    to 0), Transcoder re-anchors AvRtp.ts_off to wall-clock elapsed time and
+    drops any pre-jump straggler without disturbing a genuine network pause."""
+    import logging
+    import struct as st
+
+    sent: list[bytes] = []
+
+    class CaptureFeed:
+        def sendto(self, data, _addr):
+            sent.append(data)
+
+        def close(self):
+            pass
+
+    def mk(seq, ts, ssrc=0x1111, payload=b"\x41\x00"):
+        return st.pack("!BBHII", 0x80, 96, seq, ts, ssrc) + payload
+
+    clock = [100.0]
+    monkeypatch.setattr(tc.time, "monotonic", lambda: clock[0])
+    caplog.set_level(logging.INFO, logger=tc.__name__)
+
+    t = tc.Transcoder(None, None)
+    t._feed.close()
+    t._feed = CaptureFeed()
+    t._backlog_fn = lambda: ([], [mk(100, 90000), mk(101, 93600)])
+    t.begin()
+
+    # Normal live packet 40 ms later (+3600 ticks): untouched.
+    clock[0] = 100.04
+    t.feed(mk(102, 97200))
+    assert st.unpack_from("!I", sent[-1], 4)[0] == 97200
+
+    # Genuine 3.0 s network pause where panel RTP clock matches wall clock:
+    # skew == 0, so NO re-anchor occurs.
+    clock[0] = 103.04
+    t.feed(mk(103, 97200 + 270000))
+    assert st.unpack_from("!I", sent[-1], 4)[0] == 367200
+
+    # Encoder switch on same SSRC: 0.8 s pause + 6 missed packets + +20 s jump.
+    clock[0] = 103.84
+    jumped_raw = 367200 + 20 * 90000
+    t.feed(mk(110, jumped_raw))          # fragment 1 of new IDR
+    t.feed(mk(111, jumped_raw))          # fragment 2 of same IDR (keeps exact ts)
+    expected_ts = 367200 + int(0.8 * 90000)
+    assert st.unpack_from("!I", sent[-2], 4)[0] == expected_ts
+    assert st.unpack_from("!I", sent[-1], 4)[0] == expected_ts
+    assert "clock jumped by" in caplog.text
+
+    # Late pre-jump straggler (old seq 104, old ts) is dropped cleanly.
+    before_count = len(sent)
+    prev_last = t._in_rtp.last
+    t.feed(mk(104, 367200 + 3600))
+    assert len(sent) == before_count
+    assert t._in_rtp.last == prev_last
+
+    # Next 15 fps frame advances smoothly by +6000 ticks.
+    clock[0] = 103.907
+    t.feed(mk(112, jumped_raw + 6000))
+    assert st.unpack_from("!I", sent[-1], 4)[0] == expected_ts + 6000
+
+    # Same-SSRC backward reset to 0 after 0.5 s also re-anchors smoothly.
+    clock[0] = 104.407
+    t.feed(mk(115, 0))
+    assert st.unpack_from("!I", sent[-1], 4)[0] == expected_ts + 6000 + int(0.5 * 90000)
+
+    # Empty-backlog start initializes live tracker on the first live packet.
+    t2 = tc.Transcoder(None, None)
+    t2._feed.close()
+    t2._feed = CaptureFeed()
+    t2._backlog_fn = lambda: ([], [])
+    t2.begin()
+    t2.feed(mk(1, 50000))
+    assert t2._last_live_ts == 50000
+

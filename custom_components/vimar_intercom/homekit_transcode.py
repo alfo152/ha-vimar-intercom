@@ -35,6 +35,8 @@ from .av_stream import AvRtp
 from .homekit_audio import (
     LOOPBACK_INPUT,
     _Datagrams,
+    _signed16,
+    _signed32,
     _unlink,
     _unlink_when_written,
     ffmpeg_binary,
@@ -116,6 +118,14 @@ SNAPSHOT_FPS = 2
 # The frame-delay statistic: input frames remembered, output frames measured.
 FRAME_DELAY_KEEP = 300               # 20 s at 15 fps
 FRAME_DELAY_SAMPLES = 9000           # 10 minutes at 15 fps
+# Maximum RTP-vs-wall-clock skew allowed on the SAME SSRC before re-anchoring
+# AvRtp.ts_off (1.5 s at 90 kHz). On incoming 40517 rings, answering (200 OK)
+# switches the panel encoder from 720x576@25fps to 320x240@15fps on the same
+# SSRC with a ~15-25 s RTP timestamp jump; passed raw through -fps_mode
+# passthrough, that jump spiked Home Hub RR jitter to 1,183-1,487 ms and threw
+# video/audio RTCP SR lip-sync off right as audio began.
+VIDEO_CLOCK_JUMP_TICKS = 135000
+VIDEO_CLOCK_MAX_STEP_TICKS = 10 * 90000
 FRAME_TICKS = 90000 // PANEL_FPS     # one frame in the 90 kHz RTP clock
 # A JPEG of the panel's 320x240 is 10 to 30 KB; anything past this without
 # an end marker is not one.
@@ -249,6 +259,9 @@ class Transcoder:
         self._in_first_ts: int | None = None
         self._in_at: OrderedDict[int, float] = OrderedDict()
         self._record_delay = True
+        # Live wall-clock continuity tracker for same-SSRC encoder clock jumps.
+        self._last_live_ts: int | None = None
+        self._last_live_at: float | None = None
         self._out_first_ts: int | None = None
         self.frame_delays: list[float] = []
         # The latest decoded picture, as JPEG (SNAPSHOT_FPS).
@@ -451,6 +464,9 @@ class Transcoder:
             self._record_delay = True
         if live_ts_off is not None:
             self._in_rtp.ts_off = (self._in_rtp.ts_off + live_ts_off) & 0xFFFFFFFF
+        if self._in_rtp.last is not None:
+            self._last_live_ts = self._in_rtp.last[1]
+            self._last_live_at = time.monotonic()
         self._ready = True
         if self._on_ready:
             self._on_ready()    # anchor to the live stream, at the same instant
@@ -538,7 +554,56 @@ class Transcoder:
             self._send(packet)
 
     def _send(self, packet: bytes) -> None:
-        out = self._in_rtp.fix(packet, 96) if len(packet) >= 12 else packet
+        if len(packet) >= 12:
+            raw_ssrc = struct.unpack_from("!I", packet, 8)[0]
+            prev_ssrc = self._in_rtp.ssrc
+            prev_head = self._in_rtp.head
+            prev_last = self._in_rtp.last
+            out = self._in_rtp.fix(packet, 96)
+            if self._ready:
+                now = time.monotonic()
+                out_seq, out_ts = struct.unpack_from("!HI", out, 2)
+                ssrc_swapped = prev_ssrc is not None and raw_ssrc != prev_ssrc
+                if ssrc_swapped or self._last_live_ts is None or self._last_live_at is None:
+                    self._last_live_ts = out_ts
+                    self._last_live_at = now
+                else:
+                    dt_wall = max(0.0, now - self._last_live_at)
+                    expected = round(dt_wall * 90000)
+                    dt_rtp = _signed32(out_ts - self._last_live_ts)
+                    skew = dt_rtp - expected
+                    if abs(skew) > VIDEO_CLOCK_JUMP_TICKS:
+                        seq_ahead = prev_head is None or _signed16(out_seq - prev_head) > 0
+                        if seq_ahead:
+                            # Same-SSRC encoder clock jump or reset: re-anchor
+                            # ts_off to wall-clock elapsed time so ffmpeg's
+                            # -fps_mode passthrough emits continuous timestamps.
+                            step = max(FRAME_TICKS, min(VIDEO_CLOCK_MAX_STEP_TICKS, expected))
+                            target_ts = (self._last_live_ts + step) & 0xFFFFFFFF
+                            self._in_rtp.ts_off = (
+                                self._in_rtp.ts_off + target_ts - out_ts
+                            ) & 0xFFFFFFFF
+                            b = bytearray(out)
+                            struct.pack_into("!I", b, 4, target_ts)
+                            out = bytes(b)
+                            self._in_rtp.last = (out_seq, target_ts)
+                            out_ts = target_ts
+                            self._last_live_ts = target_ts
+                            self._last_live_at = now
+                            _LOGGER.info(
+                                "Transcoder: panel video clock jumped by %+.2f s on same SSRC, re-anchoring",
+                                skew / 90000,
+                            )
+                        else:
+                            # Late straggler from before a recent clock jump
+                            # (either direction): drop it and preserve AvRtp.last.
+                            self._in_rtp.last = prev_last
+                            return
+                    elif _signed32(out_ts - self._last_live_ts) >= 0:
+                        self._last_live_ts = out_ts
+                        self._last_live_at = now
+        else:
+            out = packet
         try:
             self._feed.sendto(out, ("127.0.0.1", self._in_port))
             self.stats["in"] += 1

@@ -43,6 +43,12 @@ _NTP_EPOCH = 2208988800           # 1900 → 1970
 _VIDEO_CLOCK = 90000
 # One panel frame (15 per second) on the 90 kHz clock.
 _FRAME_TICKS = _VIDEO_CLOCK // 15
+# Maximum RTP-vs-wall-clock skew allowed on the SAME SSRC before re-anchoring
+# _anchor (1.5 s at 90 kHz). Guards direct-video mode (and belt-and-suspenders
+# transcoded mode) against mid-call same-SSRC encoder clock jumps or resets
+# (e.g. Vimar 40517 switching 720x576@25fps -> 320x240@15fps on 200 OK).
+_CLOCK_JUMP_TICKS = 135000
+_CLOCK_MAX_STEP_TICKS = 10 * _VIDEO_CLOCK
 SR_INTERVAL = 2.0
 # How many sent packets we keep to answer NACKs. At 20-30 packets per second
 # this is about fifteen seconds, well beyond any phone's buffer.
@@ -96,6 +102,7 @@ class DirectVideo:
         self._last_ts: int | None = None
         self._last_seq: int | None = None
         self._last_wall = 0.0
+        self._last_pkt_mono: float | None = None
         # The panel stream we follow. A new SSRC is a new stream (the relay or
         # the encoder restarted), with its own sequence and clock.
         self._panel_ssrc: int | None = None
@@ -167,6 +174,7 @@ class DirectVideo:
         if len(packet) < 12:
             return
         ssrc = _ssrc(packet)
+        ssrc_swapped = False
         if self._panel_ssrc is None:
             self._panel_ssrc = ssrc
         elif ssrc != self._panel_ssrc:
@@ -177,7 +185,10 @@ class DirectVideo:
                 self.stats["late_dropped"] += 1
                 return
             self._follow_new_stream(packet)
-        self._count_upstream(_seq(packet))
+            ssrc_swapped = True
+        seq = _seq(packet)
+        prev_max_seq = self._panel_max_seq
+        self._count_upstream(seq)
         panel_ts = _ts(packet)
         if panel_ts in self._ts_map:
             # A late fragment of a frame already sent.
@@ -187,6 +198,32 @@ class DirectVideo:
             self._anchor = (panel_ts, self._ts_base)
         anchor_panel, anchor_ours = self._anchor
         delta = (panel_ts - anchor_panel) & _MASK32
+        if not ssrc_swapped and self._last_ts is not None and self._last_pkt_mono is not None:
+            dt_wall = max(0.0, time.monotonic() - self._last_pkt_mono)
+            expected = round(dt_wall * _VIDEO_CLOCK)
+            raw_our_ts = (anchor_ours + delta) & _MASK32
+            dt_rtp = _signed32(raw_our_ts - self._last_ts)
+            skew = dt_rtp - expected
+            if abs(skew) > _CLOCK_JUMP_TICKS:
+                seq_ahead = prev_max_seq is None or _signed16(seq - prev_max_seq) > 0
+                if seq_ahead:
+                    # Same-SSRC encoder clock jump or reset: re-anchor cleanly
+                    # to wall-clock elapsed time instead of spiking RR jitter
+                    # or dropping all subsequent frames on a reset to 0.
+                    step = max(_FRAME_TICKS, min(_CLOCK_MAX_STEP_TICKS, expected))
+                    next_ts = (self._last_ts + step) & _MASK32
+                    self._anchor = (panel_ts, next_ts)
+                    self._ts_map.clear()
+                    anchor_panel, anchor_ours = self._anchor
+                    delta = 0
+                    _LOGGER.info(
+                        "HomeKit: panel video clock jumped by %+.2f s on same SSRC, re-anchoring",
+                        skew / _VIDEO_CLOCK,
+                    )
+                else:
+                    # Late straggler from before a recent clock jump (either direction).
+                    self.stats["late_dropped"] += 1
+                    return
         if delta > 0x7FFFFFFF:
             # Older than the anchor and not among those sent: backlog.
             self.stats["late_dropped"] += 1
@@ -264,6 +301,7 @@ class DirectVideo:
         if self._last_ts is None or _signed32(our_ts - self._last_ts) >= 0:
             self._last_ts = our_ts
             self._last_wall = time.time()
+            self._last_pkt_mono = time.monotonic()
 
     def _sender_report(self) -> bytes:
         now = time.time()
@@ -391,7 +429,13 @@ class DirectVideo:
             self.stats["rr_cumulative_lost"] = int.from_bytes(
                 packet[off + 5:off + 8], "big", signed=True)
             jitter = struct.unpack_from("!I", packet, off + 12)[0]
-            self.stats["rr_jitter_max"] = max(self.stats["rr_jitter_max"], jitter)
+            if jitter > self.stats["rr_jitter_max"]:
+                self.stats["rr_jitter_max"] = jitter
+                if jitter > 250 * 90:
+                    _LOGGER.debug(
+                        "HomeKit: video RR jitter peak %.0f ms (cum_lost=%d)",
+                        jitter / 90, self.stats["rr_cumulative_lost"],
+                    )
 
     def send_bye(self) -> None:
         """RTCP BYE (RFC 3550 §6.6): "this stream has ended"."""

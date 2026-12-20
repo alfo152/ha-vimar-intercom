@@ -562,3 +562,57 @@ def test_tmmbr_tracks_min_and_last_and_logs_on_stop(rig, caplog):
     assert dv.stats["tmmbr_last_kbps"] == 150
     loop.run_until_complete(dv.stop())
     assert "TMMBR min=96k last=150k" in caplog.text
+
+
+def test_same_ssrc_clock_jump_and_reset_reanchor_smoothly(rig, monkeypatch, caplog):
+    """Same-SSRC encoder clock jumps (+20 s) or resets to 0 must re-anchor
+    DirectVideo smoothly to wall-clock elapsed time instead of spiking RR jitter
+    or dropping all subsequent frames as 'late'; late pre-jump stragglers drop."""
+    import logging
+
+    dv, received, run, phone, ours, loop = rig
+    caplog.set_level(logging.DEBUG, logger=video.__name__)
+    clock = [100.0]
+
+    def at(t: float, fn, *args):
+        clock[0] = t
+        with monkeypatch.context() as mp:
+            mp.setattr(video.time, "monotonic", lambda: clock[0])
+            run(fn, *args)
+
+    at(100.0, dv.begin, BACKLOG, [])
+    at(100.067, dv.on_live, panel(106, 27000, P1, marker=True))
+
+    # Same-SSRC +20 s jump after 0.8 s pause (6 missed packets): re-anchors to +0.8 s.
+    jumped = 27000 + 20 * 90000
+    at(100.867, dv.on_live, panel(113, jumped, IDR_A))
+    at(100.867, dv.on_live, panel(114, jumped, IDR_B, marker=True))
+    # Pre-jump straggler (old seq 107, old ts): dropped cleanly.
+    at(100.867, dv.on_live, panel(107, 33000, P2, marker=True))
+    # Next normal frame after jump: +6000 ticks.
+    at(100.934, dv.on_live, panel(115, jumped + 6000, P1, marker=True))
+    # Same-SSRC backward reset to 0 after 0.5 s: re-anchors instead of freezing.
+    at(101.434, dv.on_live, panel(118, 0, P2, marker=True))
+
+    rtp, _ = received()
+    assert dv.stats["late_dropped"] == 1
+    # 6 backlog + 1 live + 2 jumped IDR + 1 next + 1 reset = 11 sent
+    assert len(rtp) == 11
+    t_live = ts(rtp[6])
+    t_jump_a, t_jump_b = ts(rtp[7]), ts(rtp[8])
+    t_next = ts(rtp[9])
+    t_reset = ts(rtp[10])
+    assert t_jump_a == t_jump_b
+    assert (t_jump_a - t_live) & 0xFFFFFFFF == int(0.8 * 90000)
+    assert (t_next - t_jump_b) & 0xFFFFFFFF == 6000
+    assert (t_reset - t_next) & 0xFFFFFFFF == int(0.5 * 90000)
+    assert "clock jumped by" in caplog.text
+
+    # High RR jitter peak (>250 ms) is logged at DEBUG for live diagnostics.
+    block = (struct.pack("!IB", SSRC, 0) + (0).to_bytes(3, "big")
+             + struct.pack("!IIII", 0, 500 * 90, 0, 0))
+    rr = struct.pack("!BBHI", 0x81, 201, 7, 0x5555) + block
+    phone.sendto(dv.phone_rtcp.protect(rr), ours)
+    loop.run_until_complete(asyncio.sleep(0.05))
+    assert "RR jitter peak 500 ms" in caplog.text
+
