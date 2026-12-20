@@ -7,6 +7,8 @@ fissano la rete di sicurezza che sta in mezzo.
 """
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from custom_components.vimar_intercom import log_redact as lr
@@ -431,8 +433,9 @@ def test_loopback_documentation_and_non_addresses_stay_in_via_and_uris(text):
     ("Apartment GID: 731", "731"),
 ])
 def test_the_apartment_gid_is_masked(text, hidden):
-    out = lr.redact_plant(text)
-    assert hidden not in out and "gid#" in out
+    # The tag's four hex digits change on every run and can contain "731" themselves.
+    out, tags = re.subn(r"gid#[0-9a-f]{4}", "gid#", lr.redact_plant(text))
+    assert tags == 1 and hidden not in out
 
 
 @pytest.mark.parametrize("text", ["GID_PE=55100", "ACTUATOR_RULES.GA_GID = ?", "{'gid': None}", "gid=",
