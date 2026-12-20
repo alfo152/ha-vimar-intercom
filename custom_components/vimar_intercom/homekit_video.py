@@ -294,7 +294,7 @@ class DirectVideo:
             pass
 
     def _from_phone(self, data: bytes, addr) -> None:
-        """The phone's RTCP. For now we only observe it."""
+        """Process incoming SRTCP from the phone (RR stats, NACK resends, TMMBR, PLI/FIR)."""
         if addr[0] != self._phone[0] or not is_rtcp(data):
             return
         plain = self._srtcp_rx.unprotect(data)

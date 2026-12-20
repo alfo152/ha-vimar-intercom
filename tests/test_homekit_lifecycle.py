@@ -1818,12 +1818,15 @@ def test_reconfigure_stream_and_tmmbr_adapt_transcoder_with_rate_limit(transcodi
         tc2 = a._transcoder
         assert tc2 is not tc1 and tc1.stopped and tc2.max_bitrate == 96
 
-        # Immediate follow-up TMMBR burst is rate-limited (no ffmpeg thrashing).
+        # Immediate follow-up TMMBR burst is rate-limited (no immediate ffmpeg
+        # thrashing) and coalesced into a single deferred reconciliation task.
         FakeVideo.instances[0].on_tmmbr(64)
-        await asyncio.gather(*a._tasks)
+        await asyncio.sleep(0)
         assert a._transcoder is tc2
+        assert a._tmmbr_pending is not None
 
-        # Once rate-limit expires, TMMBR recovery ramps back up (capped at negotiated 150k).
+        # Once rate-limit expires, TMMBR recovery supersedes the pending drop
+        # and ramps back up (capped at negotiated 150k).
         a._last_reconfigure_at = 0.0
         FakeVideo.instances[0].on_tmmbr(500)
         await asyncio.gather(*a._tasks)
@@ -2321,3 +2324,150 @@ def test_ring_resets_stale_answered_and_answer_aborts_on_generation_change(acc, 
     a._hub.async_answer = slow_answer
     asyncio.run(a._answer("Talk"))
     assert a._answered is False
+
+
+def test_replacement_transcoder_timeout_without_keyframe_keeps_working_encoder(
+    transcoding, acc, monkeypatch,
+):
+    """If a replacement transcoder never produces a keyframe within KEYFRAME_WAIT,
+    _ensure_transcoder must stop the candidate and retain the working encoder."""
+    a, _procs, gate = acc
+    monkeypatch.setattr(hk, "KEYFRAME_WAIT", 0.04)
+    info = session()
+    a.sessions = {"s1": info}
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        assert await a.start_stream(info, {"width": 640, "height": 480, "fps": 15, "v_max_bitrate": 299})
+        tc0 = a._transcoder
+        orig_start = FakeTranscoder.start
+
+        async def start_no_kf(self, backlog, on_ready=None, defer=False):
+            ok = await orig_start(self, backlog, on_ready=on_ready, defer=defer)
+            self.gop.has_keyframe = False
+            return ok
+
+        FakeTranscoder.start = start_no_kf
+        try:
+            got = await a._ensure_transcoder(target={"max_bitrate": 132})
+        finally:
+            FakeTranscoder.start = orig_start
+        assert got is tc0 and a._transcoder is tc0 and not tc0.stopped
+        assert FakeTranscoder.instances[-1].stopped is True
+        await a.stop_stream(info)
+
+    asyncio.run(scenario())
+
+
+def test_suppressed_tmmbr_coalesces_and_viewer_close_upscales_encoder(
+    transcoding, acc, monkeypatch,
+):
+    """A TMMBR arriving inside RECONFIGURE_MIN_INTERVAL schedules one delayed
+    reconciliation rather than dropping the final target, and closing a tight
+    cellular viewer upscales the remaining LAN viewer's encoder."""
+    a, _procs, gate = acc
+    monkeypatch.setattr(hk, "RECONFIGURE_MIN_INTERVAL", 0.06)
+    lan, cell = session(), session()
+    cell["id"] = "s2"
+    a.sessions = {"s1": lan, "s2": cell}
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        assert await a.start_stream(lan, {"width": 640, "height": 480, "fps": 15, "v_max_bitrate": 299})
+        a._last_reconfigure_at = 0.0
+        # First TMMBR applies immediately (299 -> 132).
+        FakeVideo.instances[0].on_tmmbr(132)
+        await asyncio.sleep(0.01)
+        assert a._transcoder.max_bitrate == 132
+        # Follow-up TMMBR inside rate-limit window (132 -> 80) is coalesced and
+        # applied once the window expires.
+        FakeVideo.instances[0].on_tmmbr(80)
+        assert a._transcoder.max_bitrate == 132
+        await asyncio.sleep(0.10)
+        assert a._transcoder.max_bitrate == 80
+
+        # Reset LAN to 299 and add a 96k cellular viewer, then close cellular:
+        # remaining LAN viewer upscales back to 299k automatically.
+        lan["v_target"]["max_bitrate"] = 299
+        assert await a.start_stream(cell, {"width": 480, "height": 360, "fps": 15, "v_max_bitrate": 96})
+        assert a._transcoder.max_bitrate == 96
+        await a.stop_stream(cell)
+        await asyncio.sleep(0.10)
+        assert a._transcoder.max_bitrate == 299
+        await a.stop_stream(lan)
+
+    asyncio.run(scenario())
+
+
+def test_unexpected_transcoder_exit_falls_views_back_to_direct_video(transcoding, acc, monkeypatch):
+    """If the shared transcoder crashes mid-call, attached views immediately
+    migrate to direct panel video instead of freezing forever."""
+    a, _procs, gate = acc
+    info = session()
+    a.sessions = {"s1": info}
+    delivered = []
+    monkeypatch.setattr(hk.hkm, "gop_for_direct_video", lambda: ([b"stap"], [b"idr"]))
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        assert await a.start_stream(info, {"width": 640, "height": 480, "fps": 15, "v_max_bitrate": 299})
+        tc = a._transcoder
+        FakeVideo.instances[0].on_live = delivered.append
+        a._on_transcoder_exit(tc)
+        await asyncio.sleep(0)
+        assert a._transcoder is None
+        assert "video_tc" not in info
+        assert FakeVideo.instances[0].on_live in a.sinks
+        assert delivered == [b"stap", b"idr"]
+        await a.stop_stream(info)
+
+    asyncio.run(scenario())
+
+
+def test_ring_without_early_media_opens_in_talk_mode_and_answers_on_open(acc, monkeypatch):
+    """A 180 Ringing (no early media) opens AudioTap+AudioBridge in Talk mode
+    (so Talk can answer) and answers immediately when answer_on_open is set."""
+    a, _procs, gate = acc
+    _ringing(monkeypatch, a)
+    a._hub.video_active = False
+    monkeypatch.setattr(hk.hkm, "video_ready", lambda _hub: False)
+    monkeypatch.setitem(hk.sip.pending_incoming, "active", True)
+    monkeypatch.setitem(hk.sip.pending_incoming, "early", False)
+    monkeypatch.setitem(hk.sip.pending_incoming, "resp", "SIP/2.0 180 Ringing\r\n")
+    monkeypatch.setattr(hk, "VIDEO_WAIT", 0.02)
+
+    info = session()
+
+    async def talk_mode():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        assert await a.start_stream(info, {})
+        assert "answer" not in a._hub.log
+        await a.stop_stream(info)
+
+    asyncio.run(talk_mode())
+
+    # Now with answer_on_open=True: answers before CALL_WAIT expires.
+    a._answer_on_open = True
+    a._answered = False
+    _ringing(monkeypatch, a)
+    a._hub.video_active = False
+    info2 = session()
+    info2["id"] = "s2"
+    _open_view(a, gate, info2)
+    assert a._hub.log.count("answer") == 1
+    _close(a, info2)
+
+
+def test_homekit_talk_takes_over_away_message(acc):
+    """Speaking via HomeKit Talk while an away message is playing cancels away
+    playback and marks the call answered by HomeKit."""
+    a, _procs, _gate = acc
+    took = []
+    a._hub.in_call = True
+    a._hub.take_over_call = lambda: took.append(1) or True
+    a._on_phone_voice()
+    assert took == [1] and a._answered is True

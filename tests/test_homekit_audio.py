@@ -534,7 +534,7 @@ class TestStopping:
 class TestFirstVoice:
     """Answering on Talk needs real speech, not silence or a stray mic click,
     but must tolerate natural consonant dips and conversational iPhone levels
-    (the old VOICE_RMS=800 + instant-reset rule failed on 0/33 field rings)."""
+    (the old VOICE_RMS=800 + instant-reset rule answered 0 of 33 field rings)."""
 
     @staticmethod
     def bridge(fired):
@@ -590,6 +590,22 @@ class TestFirstVoice:
         for _ in range(50):
             b._note_voice(self.frame(5000))
         assert fired == [True]
+
+    def test_separate_talk_presses_without_intervening_pcm_reset_voice_gate(self, monkeypatch):
+        """When Talk is released iOS stops sending RTP (no quiet PCM frames);
+        two brief 60 ms noise bursts seconds apart must not add up to 120 ms."""
+        fired = []
+        b = self.bridge(fired)
+        clock = [100.0]
+        monkeypatch.setattr(audio.time, "monotonic", lambda: clock[0])
+        for _ in range(3):                        # 60 ms burst
+            b._note_voice(self.frame(5000))
+            clock[0] += 0.02
+        clock[0] += 2.0                           # 2 s gap with zero PCM frames
+        for _ in range(3):                        # another 60 ms burst
+            b._note_voice(self.frame(5000))
+            clock[0] += 0.02
+        assert fired == [], "separate bursts across a silent gap must reset accumulator"
 
 
 class TestPortPairs:
@@ -1234,3 +1250,36 @@ class TestAudioBridgeHardening:
 
         asyncio.run(scenario())
         assert "HomeKit audio background task failed" in caplog.text
+
+    def test_failed_initial_sr_starts_only_one_periodic_loop(self):
+        """If RTP succeeds while RTCP SR repeatedly raises OSError, _from_encoder
+        must still start only one _sr_loop task, not one per audio packet."""
+        calls = {"rtp": 0, "sr": 0}
+
+        class FailRtcpOnly:
+            def sendto(self, data, _addr):
+                if audio.is_rtcp(data):
+                    calls["sr"] += 1
+                    raise OSError("rtcp blocked")
+                calls["rtp"] += 1
+
+            def close(self):
+                pass
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            await bridge.start()
+            real_phone = bridge._phone_tr
+            bridge._phone_tr = FailRtcpOnly()
+            for seq in range(1, 6):
+                bridge._from_encoder(rtp(seq, seq * 960, ssrc=0x2222), ("127.0.0.1", 55555))
+            sr_tasks = [t for t in bridge._tasks if "_sr_loop" in t.get_coro().__qualname__]
+            assert len(sr_tasks) == 1, f"expected 1 _sr_loop task, got {len(sr_tasks)}"
+            assert calls["rtp"] == 5 and calls["sr"] == 1
+            bridge._phone_tr = real_phone
+            await bridge.stop()
+
+        asyncio.run(scenario())

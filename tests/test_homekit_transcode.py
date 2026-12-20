@@ -420,7 +420,7 @@ def test_transcoder_honors_negotiated_bitrate_scale_fps_and_40ms_max_delay(monke
     x264 = args[args.index("-x264-params") + 1]
     assert x264 == "repeat-headers=1:slices=1" and "fps=" not in x264
     vf = args[args.index("-vf") + 1]
-    assert "select='isnan(prev_selected_t)+lt(t,prev_selected_t)+gte(t-prev_selected_t,0.9/20)'" in vf
+    assert "select='isnan(prev_selected_t)+lt(t,prev_selected_t)+gte(t-prev_selected_t,0.95/20)'" in vf
     assert "min(iw,480)" in vf and "min(ih,360)" in vf and "force_divisible_by=2" in vf
 
 
@@ -540,3 +540,30 @@ def test_frame_delay_adapts_to_25fps_ring_timestamps(monkeypatch):
     t._from_encoder(pkt(100 + 3600, marker=True), ("127.0.0.1", 1))
     assert t._fed_at(10800 + 2300) is None
     assert round(t.frame_delays[-1] * 1000) == 80
+
+
+def test_transcoder_unexpected_exit_invokes_on_exit(monkeypatch):
+    """If the shared transcoder exits mid-call while active, on_exit fires so
+    VimarDoorbell can fall attached views back to direct video."""
+    import asyncio
+
+    proc = FakeSdpFfmpeg()
+
+    async def spawn(*_a, **_kw):
+        return proc
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _port: True)
+    exited = []
+
+    async def scenario():
+        t = tc.Transcoder(None, None)
+        t.on_exit = exited.append
+        assert await t.start(lambda: ([], []))
+        proc.terminate()
+        await asyncio.sleep(0.05)
+        await t.stop()
+        return t
+
+    t = asyncio.run(scenario())
+    assert exited == [t]

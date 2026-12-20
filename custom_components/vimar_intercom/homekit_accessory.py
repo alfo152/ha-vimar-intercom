@@ -217,6 +217,7 @@ class VimarDoorbell(Camera):
         self._transcoder: Transcoder | None = None
         self._transcoder_lock = asyncio.Lock()
         self._last_reconfigure_at = 0.0
+        self._tmmbr_pending: asyncio.Task | None = None
         # Bumped when a call or ring ends (and at a new ring): media_handler's
         # video protocol is the same for every call, so this is what tells an
         # encoder of this call from one of the previous visitor.
@@ -361,6 +362,13 @@ class VimarDoorbell(Camera):
         """First voice from the phone: whoever pressed Talk takes the call."""
         if sip.ringing() and not self._hub.in_call:
             self._spawn(self._answer("Talk"))
+        elif self._hub.in_call and hasattr(self._hub, "take_over_call"):
+            # Talk while an away message is playing (or on an outgoing auto-call
+            # with a limited silence keepalive): cancel the away message so it
+            # won't hang up mid-sentence and lift the keepalive cap.
+            if self._hub.take_over_call():
+                self._answered = True
+                _LOGGER.info("HomeKit: Talk took over from the away message")
 
     # ── re-encoding ──
 
@@ -415,7 +423,8 @@ class VimarDoorbell(Camera):
             or tc.max_fps < target["max_fps"]
         ):
             return False
-        if tc.max_bitrate > target["max_bitrate"] * 1.15:
+        margin = 1.0 if exact_bounds else 1.15
+        if tc.max_bitrate > target["max_bitrate"] * margin:
             return False
         if allow_upscale and tc.max_bitrate < target["max_bitrate"] * 0.74:
             return False
@@ -513,6 +522,7 @@ class VimarDoorbell(Camera):
                 max_fps=effective["max_fps"],
             )
             tc.generation = gen
+            tc.on_exit = self._on_transcoder_exit
 
             def attach() -> None:
                 tc.video_proto = media.video_proto
@@ -522,15 +532,17 @@ class VimarDoorbell(Camera):
                 ok = await tc.start(hkm.gop_for_direct_video, on_ready=attach, defer=early)
                 if ok and old_same_call is not None and not early:
                     # Keep old_same_call feeding live views until the new
-                    # encoder produces its first keyframe so migrated views
-                    # switch cleanly on an IDR instead of stalling up to 1 s.
+                    # encoder produces its first complete keyframe. If it times
+                    # out without a keyframe (e.g. damaged panel GOP), reject
+                    # the candidate and keep the working encoder instead of
+                    # freezing live views.
                     waited = 0.0
                     while (not tc.gop.has_keyframe and tc.running
                            and gen == self._call_gen and not self._closed
                            and waited < KEYFRAME_WAIT):
                         await asyncio.sleep(0.02)
                         waited += 0.02
-                    if not tc.running:
+                    if not tc.running or not tc.gop.has_keyframe:
                         ok = False
             except BaseException:
                 # Cancelled (or failed) with ffmpeg possibly running already.
@@ -555,9 +567,71 @@ class VimarDoorbell(Camera):
             self._transcoder = tc
             if old_same_call is not None:
                 self._migrate_transcoder_sinks(old_same_call, tc)
-                hkm.remove_video_sink(old_same_call.feed, old_same_call.video_proto)
-                await old_same_call.stop()
+                # Retire the previous encoder in a tracked, shielded task so
+                # cancelling _ensure_transcoder after ownership changed can
+                # never leak old_same_call's ffmpeg, sockets, or SDP file.
+                await asyncio.shield(self._spawn(self._retire_transcoder(old_same_call)))
             return tc
+
+    async def _retire_transcoder(self, tc: Transcoder) -> None:
+        hkm.remove_video_sink(tc.feed, tc.video_proto)
+        await tc.stop()
+
+    def _on_transcoder_exit(self, tc: Transcoder) -> None:
+        """Unexpected mid-call transcoder exit: fall attached views back to
+        direct panel video instead of leaving them frozen while audio plays."""
+        if tc is not self._transcoder or self._closed:
+            return
+        _LOGGER.warning("HomeKit: shared video transcoder exited mid-call, falling back to direct video")
+        self._transcoder = None
+        hkm.remove_video_sink(tc.feed, tc.video_proto)
+        prefix, gop = hkm.gop_for_direct_video()
+        for info in list(self.sessions.values()):
+            if info.get("stopping") or info.get("video_tc") is not tc:
+                continue
+            video = info.get("video")
+            if video is None:
+                continue
+            tc.remove_sink(video.on_live)
+            for pkt in list(prefix) + list(gop):
+                video.on_live(pkt)
+            hkm.add_video_sink(video.on_live)
+            info.pop("video_tc", None)
+            info["video_detach"] = lambda v=video: hkm.remove_video_sink(v.on_live)
+        self._spawn(tc.stop())
+
+    def _cancel_pending_reconfigure(self) -> None:
+        pending = getattr(self, "_tmmbr_pending", None)
+        if pending and not pending.done():
+            pending.cancel()
+        self._tmmbr_pending = None
+
+    def _schedule_reconfigure(self, delay: float, *, reason: str) -> None:
+        """Coalesce suppressed TMMBR / viewer-close changes into one delayed
+        reconciliation so the final requested bandwidth is never lost."""
+        pending = getattr(self, "_tmmbr_pending", None)
+        if pending and not pending.done():
+            return
+        self._tmmbr_pending = self._spawn(self._deferred_reconfigure(delay, reason))
+
+    async def _deferred_reconfigure(self, delay: float, reason: str) -> None:
+        try:
+            await asyncio.sleep(max(0.0, delay))
+            if self._closed or not self._smooth or not hkm.video_ready(self._hub):
+                return
+            tc = self._transcoder
+            if not tc or not tc.running or tc.generation != self._call_gen:
+                return
+            effective = self._effective_video_target()
+            if self._transcoder_fits(tc, effective, allow_upscale=True):
+                return
+            self._last_reconfigure_at = time.monotonic()
+            await self._reconfigure_transcoder(reason=reason)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if getattr(self, "_tmmbr_pending", None) is asyncio.current_task():
+                self._tmmbr_pending = None
 
     async def _reconfigure_transcoder(self, *, reason: str, exact_bounds: bool = False) -> None:
         if not self._smooth or self._closed or not hkm.video_ready(self._hub):
@@ -584,8 +658,13 @@ class VimarDoorbell(Camera):
         if self._transcoder_fits(tc, effective, allow_upscale=True):
             return
         now = time.monotonic()
-        if now - self._last_reconfigure_at < RECONFIGURE_MIN_INTERVAL:
+        wait = RECONFIGURE_MIN_INTERVAL - (now - self._last_reconfigure_at)
+        if wait > 0:
+            # Inside the rate-limit interval: coalesce into one delayed
+            # reconciliation instead of dropping the final requested bitrate.
+            self._schedule_reconfigure(wait, reason=f"TMMBR {capped}k (deferred)")
             return
+        self._cancel_pending_reconfigure()
         self._last_reconfigure_at = now
         _LOGGER.info("HomeKit: TMMBR %d kbit/s from %s (re-encoder %d -> %d kbit/s)",
                      capped, session_info.get("address"), tc.max_bitrate, effective["max_bitrate"])
@@ -841,10 +920,25 @@ class VimarDoorbell(Camera):
             # the first packets arrive — with no second ffmpeg spawn on cellular.
             self._spawn(self._ensure_transcoder(
                 session_info, early=True, target=session_info.get("v_target")))
+        # A real 180 Ringing without early media (offerless INVITE or failed
+        # early preview): video_active cannot become True until someone answers.
+        # In answer-on-open mode answer immediately before waiting; in Talk mode
+        # proceed straight to opening the audio bridge (AudioTap silence) so the
+        # phone enables Talk and the user's voice can answer the ring.
+        ring_no_early = bool(
+            sip.ringing()
+            and sip.pending_incoming.get("active")
+            and not sip.pending_incoming.get("early")
+            and (sip.pending_incoming.get("resp") or "").startswith("SIP/2.0 180")
+        )
+        if ring_no_early and self._answer_on_open and not self._hub.in_call:
+            self._spawn(self._answer_for(session_info, "view opened"))
         waited = 0.0
         while not (self._hub.video_active or self._hub.in_call) and waited < CALL_WAIT:
             if session_info.get("stopping"):
                 return False
+            if ring_no_early and not self._answer_on_open and sip.ringing():
+                break
             if not self._hub.call_coming:
                 # The auto-call already failed (486 Busy Here, 404, 503) or the
                 # ring ended before video arrived: fail immediately instead of
@@ -853,7 +947,7 @@ class VimarDoorbell(Camera):
                 return False
             await asyncio.sleep(0.02)
             waited += 0.02
-        if not (self._hub.video_active or self._hub.in_call):
+        if not (self._hub.video_active or self._hub.in_call or (ring_no_early and sip.ringing())):
             _LOGGER.warning("HomeKit: no call after %.0f s", CALL_WAIT)
             return False
         _mark(session_info, "call")
@@ -994,7 +1088,16 @@ class VimarDoorbell(Camera):
         v_port = session_info["v_port"]
         v_pt = _pt(stream_config.get("v_payload_type"), 99)
         # A port probe and a temporary SDP file: blocking, so off the loop.
-        tap = await asyncio.get_running_loop().run_in_executor(None, hkm.AudioTap)
+        # Shielded so cancelling _open_audio while the executor creates the tap
+        # closes it cleanly instead of leaking its UDP socket and /tmp SDP.
+        tap_fut = asyncio.get_running_loop().run_in_executor(None, hkm.AudioTap)
+        try:
+            tap = await asyncio.shield(tap_fut)
+        except asyncio.CancelledError:
+            tap_fut.add_done_callback(
+                lambda f: f.result().close() if not f.cancelled() and f.exception() is None else None
+            )
+            raise
         session_info["tap"] = tap
         if session_info.get("stopping"):
             return False
@@ -1098,6 +1201,7 @@ class VimarDoorbell(Camera):
         """
         self._answered = False
         self._call_gen += 1
+        self._cancel_pending_reconfigure()
         for info in list(self.sessions.values()):
             # Views still starting too: they would come up frozen and silent,
             # and keep their place among the hub's viewers.
@@ -1124,6 +1228,7 @@ class VimarDoorbell(Camera):
         pyhap's driver stop does it too (Camera.stop), but explicitly here the
         views' ffmpegs never outlive the integration, whatever pyhap does.
         """
+        self._cancel_pending_reconfigure()
         await asyncio.gather(
             *(self._close_session(info) for info in list(self.sessions.values())),
             return_exceptions=True)
@@ -1175,6 +1280,15 @@ class VimarDoorbell(Camera):
                 if session_info.pop("viewer", False):
                     await self._hub.stream_closed()
                     await self._hang_up_if_last()
+                # If a constrained viewer (e.g. cellular 96k) just closed while
+                # a higher-cap viewer (e.g. LAN 299k) stays open, reconcile the
+                # shared encoder so the remaining view ramps back up.
+                if (self._smooth and not self._closed and self._live_sessions()
+                        and self._transcoder and self._transcoder.running
+                        and self._transcoder.generation == self._call_gen
+                        and not self._transcoder_fits(
+                            self._transcoder, self._effective_video_target(), allow_upscale=True)):
+                    self._schedule_reconfigure(0.05, reason="viewer closed")
 
     async def _hang_up_if_last(self) -> None:
         """The last view of a call HomeKit answered or placed is closed: hang up.

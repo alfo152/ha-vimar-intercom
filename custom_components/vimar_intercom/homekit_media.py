@@ -265,6 +265,10 @@ class AudioTap:
     #: is a discontinuity (e.g. B2BUA leg switch), not packet reordering:
     #: re-anchor our sequence offset so ffmpeg does not stall waiting for it.
     MAX_SEQ_JUMP = 250
+    #: Consecutive packets whose sequence jumped moderately backwards (>-10,
+    #: <=MAX_SEQ_JUMP) while timestamps keep moving forward: re-anchor instead
+    #: of making ffmpeg drop ~2 s of new speech waiting for seq to catch up.
+    RESYNC_BEHIND_RUN = 5
     _SILENCE = b"\xff" * 160
 
     def __init__(self) -> None:
@@ -274,13 +278,21 @@ class AudioTap:
             "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Vimar\r\n"
             "c=IN IP4 127.0.0.1\r\nt=0 0\r\n"
             f"m=audio {self.port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n")
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        except BaseException:
+            try:
+                os.unlink(self.sdp_path)
+            except OSError:
+                pass
+            raise
         self._dest = ("127.0.0.1", self.port)
         self._attached = False
         # Strictly one past the highest sequence number emitted so far (mod 2^16),
         # so silence fill and stream resyncs always stay ahead of live packets.
         self._next_seq = random.randrange(1 << 16)
         self._seq_offset: int | None = None
+        self._seq_behind_run = 0
         self._ssrc = random.randrange(1, 1 << 32)
         # Our clock: the timestamp of the newest packet sent and when it left.
         self._last_ts = random.randrange(1 << 32)
@@ -358,6 +370,7 @@ class AudioTap:
             self._offset = (ts - panel_ts) & _MASK32
             self._panel_ssrc = ssrc
             self._seq_offset = (self._next_seq - panel_seq) & 0xFFFF
+            self._seq_behind_run = 0
             self._fill_seq_end = self._next_seq if self._last_at is not None else None
             self._filled_since_audio = False
             seq = self._next_seq
@@ -372,6 +385,7 @@ class AudioTap:
                     if self._fill_end is not None else 0
                 )
                 self._seq_offset = (self._next_seq + slots_ahead - panel_seq) & 0xFFFF
+                self._seq_behind_run = 0
                 self._filled_since_audio = False
             seq = (panel_seq + self._seq_offset) & 0xFFFF
             seq_delta = _signed16(seq - self._next_seq)
@@ -388,16 +402,34 @@ class AudioTap:
                 # leg switch): re-anchor sequence, fence already-sent seqs, and
                 # ensure timestamps stay strictly forward into ffmpeg.
                 self._seq_offset = (self._next_seq - panel_seq) & 0xFFFF
+                self._seq_behind_run = 0
                 if self._last_at is not None:
                     self._fill_seq_end = self._next_seq
                     if _signed32(ts - self._last_ts) <= 0:
                         ts = self._now_ts(now)
                         self._offset = (ts - panel_ts) & _MASK32
                 seq = self._next_seq
-            elif self._fill_seq_end is not None and _signed16(seq - self._fill_seq_end) < 0:
-                # Sequence falls behind silence or a prior leg already sent.
-                self.late_dropped += 1
-                return
+            elif (seq_delta < -10 and self._last_at is not None
+                  and _signed32(ts - self._last_ts) > 0):
+                # Moderate backwards sequence restart (11..MAX_SEQ_JUMP behind)
+                # with timestamps still moving forward: matches
+                # RTPAudioProtocol.RESYNC_LATE so a relay restarting lower on
+                # the same SSRC does not stall ffmpeg for seconds.
+                self._seq_behind_run += 1
+                if self._seq_behind_run >= self.RESYNC_BEHIND_RUN:
+                    self._seq_offset = (self._next_seq - panel_seq) & 0xFFFF
+                    self._fill_seq_end = self._next_seq
+                    self._seq_behind_run = 0
+                    seq = self._next_seq
+                elif self._fill_seq_end is not None and _signed16(seq - self._fill_seq_end) < 0:
+                    self.late_dropped += 1
+                    return
+            else:
+                self._seq_behind_run = 0
+                if self._fill_seq_end is not None and _signed16(seq - self._fill_seq_end) < 0:
+                    # Sequence falls behind silence or a prior leg already sent.
+                    self.late_dropped += 1
+                    return
         self._emit(rtp[hlen:end], ts, now, seq=seq)
 
     def _fill_once(self) -> None:

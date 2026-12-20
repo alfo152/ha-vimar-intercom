@@ -52,9 +52,10 @@ _LOGGER = logging.getLogger(__name__)
 KEYFRAME_SECONDS = 1.0
 # Default panel frame rate hint for the input SDP (the panel SPS carries no VUI
 # timing info; without a=framerate ffmpeg assumes 90000 fps). Output rate
-# control uses -fpsmax and real RTP timestamps (no hard-coded :fps=15 in
-# x264-params), so both 15 fps outgoing views and 25 fps 720x576 incoming rings
-# stay strictly within the negotiated bitrate ceiling.
+# control uses a VFR `select` filter with `-fps_mode passthrough` and real RTP
+# timestamps (no hard-coded :fps=15 in x264-params), so both 15 fps outgoing
+# views and 25 fps 720x576 incoming rings stay within the negotiated ceiling
+# without duplicating frames on slow streams.
 PANEL_FPS = 15
 KEYFRAME_INTERVAL = 15            # 1 s at 15 frames per second
 DEFAULT_BITRATE = 300             # kbit/s (matches HomeKit LAN ~299 kbit/s)
@@ -191,6 +192,8 @@ class Transcoder:
         self._ready = False
         self._backlog_fn = lambda: ([], [])
         self._on_ready = None
+        # Optional callback invoked if ffmpeg exits unexpectedly while active.
+        self.on_exit = None
         # The panel stream (media_handler's video protocol: one per hub, the
         # same for every call) whose packets feed this transcoder. Set by
         # whoever attaches it, to detach it from the same place.
@@ -269,17 +272,17 @@ class Transcoder:
         # True VFR cap + downscale-only filter:
         # - select drops frames arriving faster than max_fps (e.g. 25 fps ring
         #   capped for a 15 fps HomeHub view) without ever duplicating frames
-        #   when the panel runs slower or stalls (e.g. 8 fps). The 0.9 factor
-        #   absorbs +-10% RTP timestamp jitter so a 15 fps source at max_fps=15
-        #   keeps every frame, and lt(t,prev_selected_t) resets cleanly on a
-        #   timestamp wrap.
+        #   when the panel runs slower or stalls (e.g. 8 fps). The 0.95 factor
+        #   absorbs +-5% (~3.3 ms at 15 fps) RTP timestamp jitter so a 15 fps
+        #   source at max_fps=15 keeps every frame while 16 fps+ is capped
+        #   below max_fps, and lt(t,prev_selected_t) resets on timestamp wrap.
         # - -fps_mode passthrough preserves exact panel RTP timestamps so x264
         #   VFR VBV stays on target across both 15 fps views and 25 fps rings
         #   (ffmpeg 8.1's -fpsmax runs CFR and duplicates slow streams; the old
         #   hard-coded :fps=15 overran 25 fps rings by 1.67x to 520-750 kbit/s).
         video_vf = (
             f"select='isnan(prev_selected_t)+lt(t,prev_selected_t)"
-            f"+gte(t-prev_selected_t,0.9/{self.max_fps})',"
+            f"+gte(t-prev_selected_t,0.95/{self.max_fps})',"
             f"scale='min(iw,{self.max_width})':'min(ih,{self.max_height})'"
             ":force_original_aspect_ratio=decrease:force_divisible_by=2"
         )
@@ -327,6 +330,8 @@ class Transcoder:
             log_stderr(self._proc, "ffmpeg transcode", concealment_is_normal=True)))
         if self._proc.stdout is not None:
             self._tasks.append(asyncio.create_task(self._read_pictures(self._proc.stdout)))
+        if self.on_exit is not None:
+            self._tasks.append(asyncio.create_task(self._watch_exit(self._proc)))
 
         # ffmpeg opens the port only after reading the SDP: anything that
         # arrives earlier is lost. We wait until the port is taken.
@@ -461,20 +466,44 @@ class Transcoder:
         if sink in self._sinks:
             self._sinks.remove(sink)
 
+    async def _watch_exit(self, proc) -> None:
+        """Notify the accessory if the shared transcoder crashes mid-call so
+        attached views fall back to direct video instead of freezing forever."""
+        try:
+            await proc.wait()
+        except asyncio.CancelledError:
+            return
+        if self._proc is proc and self._ready:
+            self._ready = False
+            cb = self.on_exit
+            if cb is not None:
+                try:
+                    cb(self)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("Transcoder on_exit callback failed")
+
     async def stop(self) -> None:
         self._ready = False
         self._sinks.clear()
-        # ffmpeg first: its readers drain stdout and stderr until it is gone,
-        # so it never blocks on a full pipe while it shuts down.
-        await stop_ffmpeg(self._proc)
-        for task in self._tasks:
-            task.cancel()
-        if self._out_tr:
-            self._out_tr.close()
-        self._feed.close()
-        if self._sdp:
-            await asyncio.get_running_loop().run_in_executor(None, _unlink, self._sdp)
-            self._sdp = ""
+        sdp = self._sdp
+        self._sdp = ""
+        try:
+            # ffmpeg first: its readers drain stdout and stderr until it is gone,
+            # so it never blocks on a full pipe while it shuts down.
+            await stop_ffmpeg(self._proc)
+        finally:
+            for task in self._tasks:
+                task.cancel()
+            if self._out_tr:
+                self._out_tr.close()
+                self._out_tr = None
+            self._feed.close()
+            if sdp:
+                try:
+                    await asyncio.get_running_loop().run_in_executor(None, _unlink, sdp)
+                except asyncio.CancelledError:
+                    asyncio.get_running_loop().run_in_executor(None, _unlink, sdp)
+                    raise
         _LOGGER.info("Transcoding stopped: %d panel packets in, %d transcoded packets out%s",
                      self.stats["in"], self.stats["out"], self.delay_summary())
 

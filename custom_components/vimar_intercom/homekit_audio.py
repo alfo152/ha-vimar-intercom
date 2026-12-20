@@ -56,6 +56,12 @@ _OPUS_SILENCE = b"\xf8\xff\xfe"  # RFC 6716 20 ms 48 kHz silence (decodes to 320
 HOMEKIT_VOICE_RMS = 400
 HOMEKIT_VOICE_ANSWER_MS = 120
 HOMEKIT_VOICE_GAP_MS = 60
+# Wall-clock silence between decoded PCM frames beyond which _note_voice resets
+# its accumulator: iOS stops transmitting RTP completely when Talk is released
+# (so no quiet PCM frames arrive), and keepalives only inject 20 ms every 5 s.
+# 350 ms safely bridges 20 ms and 60 ms HomeHub bursts plus decoder jitter,
+# while resetting across separate Talk presses.
+HOMEKIT_VOICE_WALL_GAP_S = 0.35
 # ffmpeg binds the ports of an SDP input on every address unless told
 # otherwise (the RTCP port did, on ffmpeg 8.1). Our inputs only ever come
 # from this host.
@@ -239,6 +245,7 @@ class AudioBridge:
         self._voice_fired = False
         self._loud_ms = 0
         self._quiet_ms = 0
+        self._last_voice_at: float | None = None
         self._phone_addr = phone_addr
         self._rate = rate_hz
         self._on_pcm = on_pcm
@@ -278,6 +285,7 @@ class AudioBridge:
         self._last_rtp_wall = 0.0
         self._tx_octets = 0
         self._sr_sent = False
+        self._sr_task: asyncio.Task | None = None
         self.encoder_port = 0
         self.stats = {"to_phone": 0, "from_phone": 0, "auth_fail": 0, "replayed": 0,
                       "pcm_frames": 0, "sr_sent": 0}
@@ -544,11 +552,13 @@ class AudioBridge:
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("HomeKit: first-audio callback failed")
         self.stats["to_phone"] += 1
-        if not self._sr_sent:
+        if self._sr_task is None:
             # First audio SR goes out immediately after the first RTP packet,
             # then every SR_INTERVAL so iOS can lip-sync audio with DirectVideo.
+            # Track the periodic loop independently of _sr_sent so a transient
+            # OSError on the initial SR never spawns duplicate _sr_loop tasks.
             self._send_sr()
-            self._track(self._sr_loop())
+            self._sr_task = self._track(self._sr_loop())
 
     def _sender_report(self) -> bytes:
         """RTCP SR (RFC 3550 §6.4.1) on the phone's negotiated audio clock."""
@@ -610,6 +620,14 @@ class AudioBridge:
         stray mic click or tap never answers the ring."""
         if self._voice_fired or not self._on_first_voice:
             return
+        now = time.monotonic()
+        last = getattr(self, "_last_voice_at", None)
+        if last is not None and now - last > HOMEKIT_VOICE_WALL_GAP_S:
+            # Separate Talk presses (no RTP sent while Talk is off) must not
+            # stitch two brief noise blips seconds apart into 120 ms of speech.
+            self._loud_ms = 0
+            self._quiet_ms = 0
+        self._last_voice_at = now
         if media.rms(frame) >= HOMEKIT_VOICE_RMS:
             self._loud_ms += PCM_FRAME_MS
             self._quiet_ms = 0

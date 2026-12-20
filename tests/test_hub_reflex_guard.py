@@ -174,3 +174,36 @@ def test_silenced_switch_hangup_clears_ring_answered_for_door_routing(monkeypatc
 
     asyncio.run(main())
     assert h._ring_answered is False
+
+
+def test_auto_call_retry_does_not_fire_video_ended_prematurely(monkeypatch):
+    """When _do_auto_call fails on try 1 and retries (or falls back to the last
+    ringing panel), _on_sip_state_change must not fire _video_ended() while
+    _auto_attempting is True, or HomeKit tears down the starting view."""
+    h = hub_mod.VimarIntercomHub()
+    monkeypatch.setattr(h, "_touch", lambda: None)
+    monkeypatch.setattr(hub_mod.R, "CAMERA_TARGET_CONFIGURED", False)
+    monkeypatch.setattr(hub_mod.R, "USE_LOCAL_UDP", False)
+    h._last_ring_panel = "55002"
+    ended = []
+    h.register_video_end_callback(lambda: ended.append(1))
+    tries = {"n": 0}
+
+    async def fake_do_call(target=None, **_kw):
+        tries["n"] += 1
+        monkeypatch.setattr(hub_mod.sip, "calling", True, raising=False)
+        h._on_sip_state_change()
+        monkeypatch.setattr(hub_mod.sip, "calling", False, raising=False)
+        if tries["n"] == 1:
+            h._on_sip_state_change()
+            return False, "404 Not Found"
+        monkeypatch.setattr(hub_mod.sip, "in_call", True, raising=False)
+        h._on_sip_state_change()
+        return True, "Connesso!"
+
+    monkeypatch.setattr(hub_mod.sip, "do_call", fake_do_call)
+    h._stream_viewers = 1
+    h._auto_called = True
+    asyncio.run(h._do_auto_call(gen=h._auto_gen))
+    assert tries["n"] == 2
+    assert ended == [], "_video_ended must not fire during intermediate fallback retry"

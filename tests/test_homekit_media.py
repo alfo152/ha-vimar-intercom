@@ -736,3 +736,18 @@ def test_nal_types_and_gop_has_keyframe_handle_extensions_and_padding(monkeypatc
     assert hkm._nal_types(struct.pack("!BBHII", 0x90, 96, 3, 9000, 1) + b"\xbe\xde") == []
     monkeypatch.setattr(media, "video_proto", FakeVideoProto([idr_start, idr_end]))
     assert hkm.gop_has_keyframe() is True
+
+
+def test_moderate_backwards_sequence_restart_resyncs_after_five_packets(monkeypatch):
+    """A relay keeping SSRC and advancing timestamps while restarting seq 100
+    packets lower (< MAX_SEQ_JUMP) must resync after RESYNC_BEHIND_RUN packets
+    instead of stalling ffmpeg for ~2 seconds."""
+    tap = _tap(monkeypatch)
+    for n in range(10):
+        tap._send(_voice(200 + n, (200 + n) * 160))
+    head_seq = struct.unpack_from("!H", tap._sock.sent[-1][1], 2)[0]
+    # Sequence jumps 100 packets backwards while timestamps keep advancing!
+    for i in range(hkm.AudioTap.RESYNC_BEHIND_RUN):
+        tap._send(_voice(100 + i, (210 + i) * 160))
+    resynced_seq = struct.unpack_from("!H", tap._sock.sent[-1][1], 2)[0]
+    assert (resynced_seq - head_seq) & 0xFFFF == 1

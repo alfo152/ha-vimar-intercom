@@ -230,8 +230,12 @@ async def _start_av_ffmpeg_locked():
     _av_stopping = False
 
     loop = asyncio.get_running_loop()
+    written = loop.run_in_executor(None, _write_av_sdp)
     try:
-        sdp_path = _av_sdp_file = await loop.run_in_executor(None, _write_av_sdp)
+        sdp_path = _av_sdp_file = await asyncio.shield(written)
+    except asyncio.CancelledError:
+        written.add_done_callback(homekit_audio._unlink_when_written)
+        raise
     except Exception as e:
         _LOGGER.error("AV SDP write error: %s", e)
         return
