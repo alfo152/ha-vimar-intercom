@@ -114,9 +114,14 @@ def _split_contacts(hdrs) -> list[str]:
     raw = hdrs.get("_contact_all") or ([hdrs["contact"]] if hdrs.get("contact") else [])
     values: list[str] = []
     for line in raw:
-        current, depth, quoted = [], 0, False
+        current, depth, quoted, escaped = [], 0, False, False
         for char in line:
-            if char == '"':
+            # Inside quotes a backslash escapes the next character, as in _split_unquoted.
+            if escaped:
+                escaped = False
+            elif quoted and char == "\\":
+                escaped = True
+            elif char == '"':
                 quoted = not quoted
             elif not quoted and char in "<[":
                 depth += 1
@@ -136,8 +141,13 @@ def _call_id(hdrs):
     return hdrs.get("call-id", "")
 
 
+# A leading quoted display name (RFC 3261 25.1): it may hold <, > and \".
+_DISPLAY_NAME = re.compile(r'\s*"(?:[^"\\]|\\.)*"')
+
+
 def _tag(header_val):
-    for part in header_val.split(";"):
+    # Not inside a quoted display name ("x;tag=y" <sip:...>;tag=z).
+    for part in _DISPLAY_NAME.sub("", header_val, count=1).split(";"):
         part = part.strip()
         if part.startswith("tag="):
             return part[4:]
@@ -145,8 +155,12 @@ def _tag(header_val):
 
 
 def _angle_uri(hdr: str) -> str:
-    """L'URI di un header To/From/Contact: quello fra <...>, o tutto fino al ';'."""
-    return hdr[hdr.index("<") + 1:hdr.index(">")] if "<" in hdr and ">" in hdr else hdr.split(";")[0]
+    """L'URI di un header To/From/Contact: quello fra <...> dopo il nome visualizzato,
+    o tutto fino al ';'."""
+    m = _DISPLAY_NAME.match(hdr)
+    lt = hdr.find("<", m.end() if m else 0)
+    gt = hdr.find(">", lt + 1) if lt != -1 else -1
+    return hdr[lt + 1:gt] if gt != -1 else hdr.split(";")[0]
 
 
 def _contact_uri(hdrs: dict) -> str:

@@ -215,13 +215,26 @@ class PlantMessages:
         """vm_timeout, vm_timeout_values, apt_names: da GET_INIT_STATUS_REPLY o da
         APT_PARAMS_CHANGED. Valori non validi scartati, non propagati."""
         st = self.stats
+
+        def _seconds(v) -> int | None:
+            # isdecimal, not isdigit: "²" is a digit int() refuses. int() also
+            # refuses more than 4300 digits; either ValueError dropped the rest
+            # of the reply.
+            text = str(v).strip()
+            if not isinstance(v, int | str) or not text.isdecimal():
+                return None
+            try:
+                return int(text)
+            except ValueError:
+                return None
+
         if "vm_timeout_values" in pairs:
             vals = pairs["vm_timeout_values"]
             if isinstance(vals, list):
-                clean = [int(v) for v in vals if isinstance(v, int | str) and str(v).strip().isdigit()]
+                clean = [n for n in map(_seconds, vals) if n is not None]
                 st["vm_timeout_values"] = clean or None
-        if "vm_timeout" in pairs and str(pairs["vm_timeout"]).strip().isdigit():
-            st["vm_timeout"] = int(pairs["vm_timeout"])
+        if "vm_timeout" in pairs and (timeout := _seconds(pairs["vm_timeout"])) is not None:
+            st["vm_timeout"] = timeout
         if "apt_names" in pairs and isinstance(pairs["apt_names"], list):
             st["apt_names"] = [str(n) for n in pairs["apt_names"]]
 

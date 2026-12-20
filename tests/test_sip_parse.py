@@ -118,3 +118,33 @@ def test_angle_uri_with_and_without_brackets():
     assert sip._angle_uri('"Targa" <sip:55001@192.168.0.5:5060;transport=udp>;tag=1') == \
         "sip:55001@192.168.0.5:5060;transport=udp"
     assert sip._angle_uri("sip:55001@192.168.0.5;tag=1") == "sip:55001@192.168.0.5"
+
+
+def test_a_quoted_display_name_does_not_lend_its_brackets_or_tag():
+    """RFC 3261 25.1: a quoted display name may hold `<`, `>`, `;` and `\\"`. The URI
+    is the one in brackets after it, and the tag the header's own parameter: a
+    caller named "Rossi <casa>" became the URI `casa` (caller id, ring log, the
+    BYE's To), one with `>` an empty URI, and `;tag=` in the name the dialog's tag."""
+    uri = "sip:55001@192.168.0.5:5060"
+    for name in ('"Rossi <casa>"', '"a>b"', '"x;tag=fake"', r'"say \"<hi>\""', '"<"'):
+        hdr = f"{name} <{uri}>;tag=real"
+        assert sip._angle_uri(hdr) == uri, name
+        assert sip._tag(hdr) == "real", name
+    # Without a quoted name nothing changes, an unclosed quote included.
+    assert sip._angle_uri(f"Targa <{uri}>") == uri
+    assert sip._angle_uri(f'"Targa <{uri}>') == uri
+    assert sip._tag(f'"Targa <{uri}>;tag=real') == "real"
+    assert sip._tag(f'Tab 7" Up <{uri}>;tag=real') == "real"
+
+
+def test_an_escaped_quote_in_a_display_name_does_not_join_two_contacts():
+    """`\\"` inside a quoted display name does not close it (RFC 3261 25.1). Read as a
+    closing quote, it left the rest of the line "inside quotes": the comma between
+    two bindings no longer split them, and the first `expires=` of the merged value
+    (another device's) could be taken for ours."""
+    first = r'"Tab 5\" Up" <sip:60901@192.0.2.1>;expires=600'
+    second = '<sip:60901@192.0.2.2>;+sip.instance="<urn:uuid:ours>";expires=120'
+    assert sip._split_contacts({"_contact_all": [f"{first}, {second}"]}) == [first, second]
+    # And a comma after it, still inside the name, does not split one binding in two.
+    one = r'"5\", cucina" <sip:1@192.0.2.1>;expires=60'
+    assert sip._split_contacts({"_contact_all": [one]}) == [one]

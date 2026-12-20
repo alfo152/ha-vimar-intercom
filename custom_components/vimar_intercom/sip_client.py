@@ -279,6 +279,13 @@ def _next_cseq():
     return cseq_counter
 
 
+def _cseq_number(hdrs: dict) -> int | None:
+    """The number of a response's CSeq ("2 INVITE" -> 2), None when it is missing
+    or not a number: that answer cannot be matched to a request of ours."""
+    m = re.match(r"\s*(\d{1,10})(?:\s|$)", hdrs.get("cseq", ""), re.ASCII)
+    return int(m.group(1)) if m else None
+
+
 # ─── Digest Auth ────────────────────────────────────────────────────
 
 # L'ultima sfida del proxy (Proxy-Authenticate): con quella gli INFO di keyframe
@@ -684,7 +691,9 @@ async def _close_orphan_invite(code: int, hdrs: dict, ack: bool = True) -> None:
     l'avvio del media), solo il BYE."""
     cid = _call_id(hdrs)
     to_hdr, from_hdr = hdrs.get("to", ""), hdrs.get("from", "")
-    num = hdrs.get("cseq", "1").split()[0]
+    num = _cseq_number(hdrs)
+    if num is None:  # unreadable: our last number, so the BYE is above the INVITE's
+        num = cseq_counter
     uri = _angle_uri(to_hdr)
     route = _route_line()
     if code >= 300:  # ACK di un non-2xx: stessa transazione, quindi stesso branch dell'INVITE
@@ -699,7 +708,7 @@ async def _close_orphan_invite(code: int, hdrs: dict, ack: bool = True) -> None:
                    f"Content-Length: 0\r\n\r\n")
     if code < 300 and not (in_call and cid == call_state["call_id"]):
         _LOGGER.warning("200 OK di una chiamata già annullata (%s): chiudo il dialogo con BYE", cid[:24])
-        await send(f"BYE {uri} SIP/2.0\r\n{_via_line(_gen())}{head}CSeq: {int(num) + 1} BYE\r\n"
+        await send(f"BYE {uri} SIP/2.0\r\n{_via_line(_gen())}{head}CSeq: {num + 1} BYE\r\n"
                    f"User-Agent: {C.USER_AGENT}\r\nContent-Length: 0\r\n\r\n")
 
 
@@ -1013,13 +1022,17 @@ def _granted_expires(hdrs) -> int | None:
     """
     instance = f"urn:uuid:{R.DEVICE_UUID}" if R.DEVICE_UUID else ""
     ours = f"{MY_IP}:{_my_port()}" if MY_IP else ""
+    def _number(text: str) -> int | None:
+        # isdigit() lets "²" through and int() refuses it, as it refuses more
+        # than 4300 digits; hundreds of digits overflow the float in renew_delay.
+        return int(text) if re.fullmatch(r"\d{1,10}", text, re.ASCII) else None
+
     for value in _split_contacts(hdrs):
         if (instance and instance in value) or (ours and ours in value):
             m = re.search(r";\s*expires\s*=\s*(\d+)", value)
-            if m:
-                return int(m.group(1))
-    raw = str(hdrs.get("expires", "")).strip()
-    return int(raw) if raw.isdigit() else None
+            if m and (granted := _number(m.group(1))) is not None:
+                return granted
+    return _number(str(hdrs.get("expires", "")).strip())
 
 
 async def do_register():
@@ -1368,7 +1381,9 @@ async def do_call(target=None, silence_limit=None, answer_timeout=None, ring_tim
                 continue
 
             if code in (401, 407):
-                rseq = int(hdrs.get("cseq", "0").split()[0] or 0)
+                rseq = _cseq_number(hdrs)
+                if rseq is None:
+                    continue  # no CSeq we can read: not an answer to an INVITE of ours
                 await send(_ack(ttag, rseq, _via_branch(hdrs)))
                 if rseq != cur_seq:
                     continue  # ritrasmissione di una sfida già soddisfatta: solo l'ACK

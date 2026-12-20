@@ -92,6 +92,15 @@ def test_a_silent_intercom_is_a_timeout_with_advice(cf, monkeypatch):
     assert not ok and msg.startswith("Timeout") and "same network" in msg
 
 
+@pytest.mark.parametrize("status", ["²00", "9" * 5000], ids=["superscript", "too-many-digits"])
+def test_a_status_code_that_is_not_a_number_is_not_a_final_answer(cf, monkeypatch, status):
+    # str.isdigit() let both through and int() raised ValueError out of the
+    # setup step: an unknown error instead of the test result.
+    port, _ = udp_intercom([[f"SIP/2.0 {status} OK\r\n\r\n"]])
+    ok, msg = register_udp(cf, monkeypatch, port, timeout=0.3)
+    assert not ok and msg.startswith("Timeout")
+
+
 def test_a_deadline_already_past_is_a_timeout(cf, monkeypatch):
     port, _ = udp_intercom([["SIP/2.0 200 OK\r\n\r\n"]])
     ok, msg = register_udp(cf, monkeypatch, port, timeout=0)
@@ -230,6 +239,13 @@ def test_cloud_refusals_are_explained(cf, monkeypatch, tls_cert, replies, expect
     port, _ = tls_relay(tls_cert, replies)
     ok, msg = register_cloud(cf, monkeypatch, tls_cert, [("127.0.0.1", port)])
     assert (ok, msg) == (False, expected)
+
+
+def test_a_relay_status_that_is_not_a_number_is_not_a_final_answer(cf, monkeypatch, tls_cert):
+    # A ValueError here also skipped the relays still to try.
+    port, _ = tls_relay(tls_cert, [b"SIP/2.0 \xc2\xb200 OK\r\n\r\n"])
+    ok, msg = register_cloud(cf, monkeypatch, tls_cert, [("127.0.0.1", port)], timeout=0.5)
+    assert not ok and msg.startswith("Cloud registration failed (127.0.0.1:")
 
 
 def test_an_unreachable_relay_is_skipped_for_the_next_one(cf, monkeypatch, tls_cert):

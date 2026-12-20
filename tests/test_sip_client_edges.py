@@ -149,11 +149,11 @@ def test_sdp_corners_bad_port_keyless_crypto_and_media_level_address():
         "v=0\r\nc=IN IP4 192.0.2.5\r\n"
         "m=audio 4000 RTP/SAVP 0\r\nc=IN IP4 192.0.2.6\r\n"
         "a=crypto:1 AES_CM_128_HMAC_SHA1_80\r\n"
-        "a=crypto:2 AES_CM_128_HMAC_SHA1_80 inline:QUJD\r\n"
+        "a=crypto:2 AES_CM_128_HMAC_SHA1_80 inline:QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIz\r\n"
         "m=video x RTP/AVP 96\r\n")
     assert parsed["audio"]["ip"] == "192.0.2.6", "the line's own c= wins"
     assert parsed["audio"]["crypto"] == [{"tag": "2", "suite": "AES_CM_128_HMAC_SHA1_80"}]
-    assert parsed["audio"]["crypto_key"] == "QUJD"
+    assert parsed["audio"]["crypto_key"] == "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIz"
     assert parsed["video"]["port"] == 0, "a port that is not a number is a refused line"
 
 
@@ -1282,3 +1282,32 @@ def test_options_waits_past_a_provisional_answer_after_the_challenge(net):
     net.script.extend([[lambda m: _reply(m, 407, extra=CHALLENGE)],
                        [lambda m: _reply(m, 100), lambda m: _reply(m, 200)]])
     assert asyncio.run(sip.do_options()) == (True, "OK: 200")
+
+
+@pytest.mark.parametrize("cseq", ["abc INVITE", "INVITE", "-1x INVITE"])
+def test_an_answer_with_an_unreadable_cseq_is_ignored_not_raised(net, cseq):
+    """A challenge whose CSeq number is not a number cannot be acknowledged or
+    matched to our INVITE: int() raised out of do_call. It is ignored like any
+    other answer that is not ours, and the real final answer still ends the call."""
+    def bad_challenge(m):
+        reply = _reply(m, 407, extra=CHALLENGE)
+        return reply.replace(f"CSeq: {_hdrs(m)['CSeq']}", f"CSeq: {cseq}")
+
+    net.script.append([bad_challenge, lambda m: _reply(m, 486, "Busy Here")])
+    assert asyncio.run(sip.do_call()) == (False, "486 Busy Here")
+    assert not sip.calling
+    assert not any("ACK" in m.split("\r\n")[0] and "CSeq: INVITE" in m for m in net.sent)
+
+
+def test_an_orphan_answer_with_an_unreadable_cseq_still_gets_its_ack(net, monkeypatch):
+    """The panel's answer to an INVITE nobody waits for any more: the ACK goes out
+    with our last CSeq instead of an exception ending the handler, and the BYE is
+    above the INVITE's number, or the panel would refuse it as out of order."""
+    monkeypatch.setattr(sip, "cseq_counter", 500)
+    hdrs = {"to": "<sip:55001@plant.example>;tag=t", "from": "<sip:7001@plant.example>;tag=f",
+            "call-id": "orphan-1", "cseq": "abc INVITE"}
+    asyncio.run(sip._close_orphan_invite(486, hdrs))
+    ack = next(m for m in net.sent if m.startswith("ACK "))
+    assert "CSeq: 500 ACK\r\n" in ack
+    asyncio.run(sip._close_orphan_invite(200, hdrs))
+    assert any(m.startswith("BYE ") and "CSeq: 501 BYE\r\n" in m for m in net.sent)

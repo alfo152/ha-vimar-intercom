@@ -1011,8 +1011,9 @@ async def restore_sps_pps(store) -> None:
 
 
 def panel_id(uri: str | None) -> str | None:
-    """The SIP id of a panel's URI (sip:55100@domain;x=y -> 55100)."""
-    return uri.split(":")[-1].split("@")[0].split(";")[0] if uri else None
+    """The SIP id of a panel's URI (sip:55100@domain:5060;x=y -> 55100)."""
+    # The user part: what follows the last ":" is the port when the URI has one.
+    return uri.split("@")[0].split(":")[-1].split(";")[0] if uri else None
 
 
 def _current_panel() -> str | None:

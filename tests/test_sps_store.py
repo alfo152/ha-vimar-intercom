@@ -212,3 +212,15 @@ def test_clip_non_usa_gli_sps_pps_di_un_altra_targa(monkeypatch, tmp_path):
         await asyncio.sleep(0.05)
 
     asyncio.run(s())
+
+
+def test_the_panel_id_is_the_user_of_the_uri_not_its_port():
+    """The SPS/PPS are kept per panel: with a port in the URI (a From or a target
+    written as sip:55001@192.168.0.5:5060) the id was the port, the same "5060"
+    for every panel, and one panel's parameter sets were used for another's video."""
+    assert media.panel_id("sip:55100@example.invalid;x=y") == "55100"
+    assert media.panel_id("sip:55001@192.168.0.5:5060") == "55001"
+    assert media.panel_id("sip:55002@192.168.0.5:5060;transport=udp") == "55002"
+    assert media.panel_id("sips:55001@[fe80::1]:5061") == "55001"
+    assert media.panel_id("sip:55001;user=phone@example.invalid") == "55001"
+    assert media.panel_id("") is None and media.panel_id(None) is None

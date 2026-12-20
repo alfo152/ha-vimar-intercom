@@ -233,6 +233,49 @@ def test_an_srtp_line_we_refuse_gets_no_media(monkeypatch):
     assert vp.remote_addr == ("192.0.2.20", 9078)
 
 
+@pytest.mark.parametrize("bad_key", ["QUJD", "QUJDREVGR0g", "%%%%"])
+def test_an_srtp_key_that_cannot_be_used_refuses_the_line(monkeypatch, bad_key):
+    """A key that is not base64 or is shorter than the 30 bytes of an SRTP
+    master key made SRTPContext raise inside setup_media, after our 200 OK in
+    a re-INVITE: the call was left half set up. Such a line is now one with no
+    usable crypto: refused with port 0 and no media, like an unknown suite."""
+    import asyncio
+
+    from custom_components.vimar_intercom import media_handler as mh
+    offer = sip.parse_sdp(
+        "v=0\r\nc=IN IP4 192.0.2.20\r\n"
+        f"m=audio 7078 RTP/SAVP 0\r\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{bad_key}\r\n"
+        "m=video 9078 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n")
+    assert offer["audio"].get("refused") is True
+    assert "crypto_key" not in offer["audio"]
+    assert _mline(sip.build_sdp(offer), "audio").startswith("m=audio 0 ")
+
+    ap, vp = mh.RTPAudioProtocol(), mh.RTPVideoProtocol()
+    for k, v in dict(audio_proto=ap, video_proto=vp, _stun_task=None, _audio_task=None,
+                     _tx_task=None).items():
+        monkeypatch.setattr(mh, k, v)
+    monkeypatch.setattr(mh.frame_grabber, "start", lambda vp: None)
+    monkeypatch.setattr(mh.frame_grabber, "stop", lambda vp: None)
+
+    async def go():
+        await mh.setup_media(offer)
+        for name in ("_stun_task", "_audio_task", "_tx_task"):
+            getattr(mh, name).cancel()
+    asyncio.run(go())
+    assert ap.remote_addr is None and ap.srtp_rx is None
+    assert vp.remote_addr == ("192.0.2.20", 9078)
+
+
+def test_a_later_usable_key_wins_over_an_unusable_first_one():
+    offer = sip.parse_sdp(
+        "v=0\r\nc=IN IP4 192.0.2.20\r\nm=audio 7078 RTP/SAVP 0\r\n"
+        "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:QUJD\r\n"
+        f"a=crypto:2 AES_CM_128_HMAC_SHA1_80 inline:{KEY_A}\r\n")
+    assert offer["audio"]["crypto_key"] == KEY_A
+    assert offer["audio"]["crypto_tag"] == "2"
+    assert "refused" not in offer["audio"]
+
+
 UNKNOWN_OFFER = (
     "v=0\r\nc=IN IP4 192.0.2.20\r\n"
     "m=audio 7078 RTP/AVP 0\r\n"

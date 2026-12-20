@@ -107,6 +107,20 @@ def test_a_target_given_by_hand_uses_its_own_door_actuator(hub):
     assert hub.sent[-1][:2] == ("sip:55002@d", "OPEN_INT")
 
 
+@pytest.mark.parametrize("target", [" 55002", "55002 ", 55002])
+def test_a_target_that_needs_cleaning_still_uses_its_own_door_actuator(hub, target):
+    """The audio WebSocket's door action passes its target as it came. The URI was
+    built from the cleaned id, but the phonebook was asked for the raw one: with a
+    space around it no actuator matched, and the panel got the default body
+    instead of its own."""
+    runtime.configure({**BASE, "actuators": [DOOR_OPEN, {"name": "Interno", "msg": "OPEN_INT",
+                                                         "target": "55002", "icon": "door"}]})
+    asyncio.run(hub.async_door(target=target))
+    assert hub.sent[-1][:2] == ("sip:55002@d", "OPEN_INT")
+    assert hub.stats["last_door_target"] == "55002"
+    assert hub.stats["last_door_command_source"] == "phonebook"
+
+
 def test_the_open_door_service_has_no_default_command():
     """Without `command` the service must not force OPEN_2F over the phonebook."""
     src = (Path(runtime.__file__).parent / "services.py").read_text(encoding="utf-8")
