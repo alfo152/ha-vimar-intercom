@@ -34,6 +34,38 @@ async def broadcast(msg_type, msg):
         await _broadcast(msg_type, msg)
 
 
+def rtp_payload_bounds(packet: bytes) -> tuple[int, int] | None:
+    """Return ``(start, end)`` of the RTP payload, or ``None`` if malformed/empty.
+
+    Validates fixed header, CSRC list, optional header extension (X=1, RFC 3550
+    §5.3.1), and optional trailing padding (P=1, RFC 3550 §5.1). Rejects
+    truncated extensions and invalid padding lengths (0 or overlapping the
+    header) so callers never slice with a negative end index or pass raw
+    extension/padding bytes into audio or H.264 decoders.
+    """
+    n = len(packet)
+    if n < 12:
+        return None
+    hlen = 12 + (packet[0] & 0x0F) * 4
+    if hlen > n:
+        return None
+    if packet[0] & 0x10:  # X=1: 4-byte extension header + 32-bit word payload
+        if n < hlen + 4:
+            return None
+        hlen += 4 + int.from_bytes(packet[hlen + 2:hlen + 4], "big") * 4
+        if hlen > n:
+            return None
+    end = n
+    if packet[0] & 0x20:  # P=1: last byte is padding length (including itself)
+        pad = packet[-1]
+        if pad == 0 or hlen + pad > n:
+            return None
+        end = n - pad
+    if end <= hlen:
+        return None
+    return hlen, end
+
+
 # ─── G.711 μ-law codec ──────────────────────────────────────────────
 
 def _build_ulaw_decode_table():
@@ -243,12 +275,10 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
 
         if (rtp[1] & 0x7F) != 0:  # not PCMU
             return
-        cc = rtp[0] & 0x0F
-        hlen = 12 + cc * 4
-        if rtp[0] & 0x10 and len(rtp) >= hlen + 4:  # header extension: non è voce
-            hlen += 4 + struct.unpack_from('!H', rtp, hlen + 2)[0] * 4
-        if len(rtp) <= hlen:
+        bounds = rtp_payload_bounds(rtp)
+        if bounds is None:
             return
+        hlen, end = bounds
         # Forward decrypted RTP to AV ffmpeg port (only while ffmpeg is up)
         if self.forward_av:
             try:
@@ -261,10 +291,7 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
                 sink(rtp)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Audio RTP sink failed")
-        end = len(rtp) - (rtp[-1] if rtp[0] & 0x20 else 0)  # RTP padding is not voice
         payload = rtp[hlen:end]
-        if not payload:
-            return
         self.pkt_count += 1
         if self.pkt_count == 1:
             _LOGGER.info("First %s audio from %s (%dB)",
@@ -316,8 +343,11 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
 
     def _emit(self, pcm: bytes) -> None:
         self._a_last = pcm
-        for tap in pcm_taps:
-            tap(pcm)
+        for tap in tuple(pcm_taps):
+            try:
+                tap(pcm)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Audio PCM tap failed")
         try:
             self.audio_buffer.put_nowait(pcm)
         except asyncio.QueueFull:
@@ -339,7 +369,11 @@ class RTPAudioProtocol(asyncio.DatagramProtocol):
         rtp = header + ulaw_payload
         if self.srtp_tx:
             rtp = self.srtp_tx.protect(rtp)
-        self.transport.sendto(rtp, self.remote_addr)
+        try:
+            self.transport.sendto(rtp, self.remote_addr)
+        except OSError as err:
+            _LOGGER.debug("Audio RTP TX send failed: %s", err)
+            return
         self.tx_count += 1
         if self.tx_count == 1:
             _LOGGER.info("First %s audio TX → %s (PT 0, %dB)",
@@ -383,6 +417,12 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
     RESYNC_BACK = 5
     BACK_REORDER = 16  # the relay reorders by up to 15 places
 
+    # Cap on a single FU-A reassembly buffer (a 720p/1080p IDR is ~30-120 KB;
+    # 512 KB prevents unbounded memory growth if a peer streams fragments
+    # without an END marker) and maximum assembly lifetime.
+    _FUA_MAX_BYTES = 512 * 1024
+    _FUA_MAX_AGE = 2.0
+
     def __init__(self):
         self.transport = None
         self.remote_addr = None
@@ -408,6 +448,7 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         # FU-A reassembly buffer
         self._fua_buf = bytearray()
         self._fua_started = False
+        self._fua_started_at = 0.0
         self._fua_expected_seq = None  # Track RTP seq for FU-A continuity
         # Ordered NAL send queue — preserves SPS→PPS→IDR order
         self._nal_queue: asyncio.Queue | None = None
@@ -447,25 +488,39 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
         self._nal_types = {}  # type -> count
 
     def sps_pps(self, own_only: bool = False) -> tuple[bytes, bytes] | None:
-        """Gli ultimi SPS e PPS di questa targa (anche dalla chiamata prima), se ci sono
-        entrambi: con quelli ffmpeg (/av, foto) decodifica dal primo IDR. Se questa targa
-        non ne ha ancora mai mandati (mai chiamata prima, o cache persa a un aggiornamento),
-        quelli di un'altra: la risoluzione cambia raramente, meglio una foto con quelli
-        che nessuna foto ad aspettare l'SPS in banda (fino a 6 s sulla 40515).
-        own_only: mai quelli di un'altra targa (il clip li userebbe per tutta la durata)."""
+        """Gli ultimi SPS e PPS di questa targa e direzione (anche dalla chiamata prima),
+        se ci sono entrambi: con quelli ffmpeg (/av, foto) decodifica dal primo IDR.
+
+        Incoming rings and outgoing views are stored under distinct keys
+        (``<panel>:ring`` vs ``<panel>``) because panels like the 40517 honour
+        ``b=AS:256`` on outgoing views (320x240 @ 15 fps) yet ignore it on
+        incoming rings (720x576 @ 25 fps). With ``own_only=True`` (HomeKit
+        transcoder, ring clip) we never borrow another panel's or the opposite
+        direction's SPS/PPS, avoiding a resolution-mismatched decoder init.
+        With ``own_only=False`` (snapshot fallback), we prefer the same panel's
+        other direction before falling back to any other panel."""
         if self._last_sps and self._last_pps:
             return self._last_sps, self._last_pps
-        return None if own_only else next((ps for ps in self._ps_by_panel.values() if all(ps)), None)
+        if own_only:
+            return None
+        base = (self.panel or "").split(":", 1)[0]
+        if base and base != self.panel:
+            same_panel = self._ps_by_panel.get(base)
+            if same_panel and all(same_panel):
+                return same_panel
+        return next((ps for ps in self._ps_by_panel.values() if all(ps)), None)
 
-    def sps_pps_of(self, panel: str | None) -> tuple[bytes, bytes] | None:
-        """The stored SPS and PPS of this panel, when both are known."""
-        ps = self._ps_by_panel.get(panel or "")
+    def sps_pps_of(self, panel: str | None, *, incoming: bool = False) -> tuple[bytes, bytes] | None:
+        """The stored SPS and PPS of this panel (and call direction), when both are known."""
+        ps = self._ps_by_panel.get(panel_key(panel, incoming=incoming))
         return ps if ps and all(ps) else None
 
-    def set_panel(self, panel: str | None) -> None:
-        """Chiamata (o anteprima) con questa targa: si riparte dai suoi SPS/PPS."""
-        self.panel = panel
-        self._last_sps, self._last_pps = self._ps_by_panel.get(panel or "", (None, None))
+    def set_panel(self, panel: str | None, *, incoming: bool = False) -> None:
+        """Chiamata (o anteprima) con questa targa: si riparte dai suoi SPS/PPS
+        (separando squilli in ingresso e viste in uscita, vedi sps_pps)."""
+        key = panel_key(panel, incoming=incoming)
+        self.panel = key or None
+        self._last_sps, self._last_pps = self._ps_by_panel.get(key, (None, None))
 
     def connection_made(self, transport):
         self.transport = transport
@@ -513,19 +568,13 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                           self.pkt_count, len(rtp), self._srtp_ok, self._srtp_fail,
                           self._nal_count, self._nal_types)
 
-        # Parse RTP header
-        cc = rtp[0] & 0x0F
-        hlen = 12 + cc * 4
-        seq = struct.unpack_from('!H', rtp, 2)[0]
-        # Check for extension header
-        if rtp[0] & 0x10:
-            if len(rtp) < hlen + 4:
-                return
-            ext_len = struct.unpack_from('!H', rtp, hlen + 2)[0]
-            hlen += 4 + ext_len * 4
-        if len(rtp) <= hlen:
+        # Parse RTP header (validating CSRC, X=1 extension, and P=1 padding)
+        bounds = rtp_payload_bounds(rtp)
+        if bounds is None:
             return
-        self._reorder(seq, struct.unpack_from('!I', rtp, 8)[0], rtp[hlen:], rtp)
+        hlen, end = bounds
+        seq = struct.unpack_from('!H', rtp, 2)[0]
+        self._reorder(seq, struct.unpack_from('!I', rtp, 8)[0], rtp[hlen:end], rtp)
 
     def _forward_av(self, rtp):
         try:
@@ -764,6 +813,7 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                 self._fua_buf = bytearray([nal_header])
                 self._fua_buf.extend(fragment)
                 self._fua_started = True
+                self._fua_started_at = time.monotonic()
                 self._fua_expected_seq = (seq + 1) & 0xFFFF
                 if nal_unit_type in (5, 7, 8) or self.pkt_count <= 20:
                     _LOGGER.debug("FU-A START seq=%d nalType=%d fragSize=%d",
@@ -776,6 +826,14 @@ class RTPVideoProtocol(asyncio.DatagramProtocol):
                 # Un frammento mancante = NAL col buco: mai emetterlo (vedi _lost).
                 if self._fua_expected_seq is not None and seq != self._fua_expected_seq:
                     self._lost(f"FU-A: attesa seq {self._fua_expected_seq}, arrivata {seq}")
+                    self._fua_buf = bytearray()
+                    self._fua_started = False
+                    self._fua_expected_seq = None
+                    return
+                if (len(self._fua_buf) + len(fragment) > self._FUA_MAX_BYTES
+                        or (self._fua_started_at
+                            and time.monotonic() - self._fua_started_at > self._FUA_MAX_AGE)):
+                    self._lost("FU-A: limite dimensione o durata superato")
                     self._fua_buf = bytearray()
                     self._fua_started = False
                     self._fua_expected_seq = None
@@ -990,12 +1048,27 @@ async def restore_sps_pps(store) -> None:
     """SPS/PPS dell'ultima chiamata dallo storage di HA (Store, uno per entry) al
     protocollo video, e da qui in poi ogni coppia diversa che la targa manda viene
     salvata. Senza, la prima /av dopo un riavvio di HA non ha sprop nell'SDP e aspetta
-    l'SPS in banda (~6 s sulla 40515 se la richiesta di keyframe tarda)."""
+    l'SPS in banda (~6 s sulla 40515 se la richiesta di keyframe tarda).
+
+    Pre-direction-isolation stores (no ``by_direction`` marker) stored incoming
+    rings and outgoing views under the same bare panel key: on a 40517 where
+    rings are 720x576 and outgoing views are 320x240, trusting a bare legacy
+    entry as an outgoing view would seed the wrong resolution. Migrate any
+    unclassified legacy pair to ``""`` (snapshot-only fallback, ignored by
+    ``own_only=True``) until each direction learns its own in-band SPS/PPS.
+    """
     saved = await store.async_load()
-    try:  # {"panels": {"55001": {"sps": b64, "pps": b64}, ...}}
-        video_proto._ps_by_panel = {
+    try:  # {"panels": {"55001": {"sps": b64, "pps": b64}, ...}, "by_direction": True}
+        panels = {
             str(k): (base64.b64decode(v["sps"]), base64.b64decode(v["pps"]))
             for k, v in saved["panels"].items()}
+        if saved.get("by_direction"):
+            video_proto._ps_by_panel = panels
+        elif panels:
+            # Legacy store without direction separation: keep one pair as generic
+            # snapshot-only fallback ("") so first-ring photos still decode
+            # immediately without poisoning own_only=True transcode/SDP/clips.
+            video_proto._ps_by_panel = {"": next(iter(panels.values()))}
     except (TypeError, KeyError, ValueError, AttributeError):
         try:  # formato di prima di 787bb87 (una sola coppia, non per targa): tenuta
             # come fallback generico invece di perderla al primo riavvio dopo
@@ -1005,15 +1078,33 @@ async def restore_sps_pps(store) -> None:
                 "": (base64.b64decode(saved["sps"]), base64.b64decode(saved["pps"]))}
         except (TypeError, KeyError, ValueError):
             pass  # niente di salvato (o rotto): si aspetta la targa come prima
-    video_proto.on_sps_pps = lambda: store.async_delay_save(
-        lambda: {"panels": {k: {"sps": base64.b64encode(s).decode(), "pps": base64.b64encode(p).decode()}
-                            for k, (s, p) in video_proto._ps_by_panel.items()}}, 5)
+    # Bind `vp` locally so the delayed save callback cannot hit AttributeError
+    # if unload sets global `video_proto = None` during the 5 s delay.
+    vp = video_proto
+    vp.on_sps_pps = lambda: store.async_delay_save(
+        lambda: {
+            "panels": {k: {"sps": base64.b64encode(s).decode(), "pps": base64.b64encode(p).decode()}
+                       for k, (s, p) in vp._ps_by_panel.items()},
+            "by_direction": True,
+        }, 5)
 
 
 def panel_id(uri: str | None) -> str | None:
     """The SIP id of a panel's URI (sip:55100@domain:5060;x=y -> 55100)."""
     # The user part: what follows the last ":" is the port when the URI has one.
     return uri.split("@")[0].split(":")[-1].split(";")[0] if uri else None
+
+
+def panel_key(panel: str | None, *, incoming: bool = False) -> str:
+    """Storage key for a panel's cached SPS/PPS.
+
+    Outgoing views use the bare panel id (backward-compatible with existing HA
+    storage); incoming rings use ``<panel>:ring`` so 720x576 rings and 320x240
+    outgoing views from the same 40517 panel never poison each other's sprop.
+    """
+    if not panel:
+        return ""
+    return f"{panel}:ring" if incoming else panel
 
 
 def _current_panel() -> str | None:
@@ -1023,6 +1114,20 @@ def _current_panel() -> str | None:
     pi = sip.pending_incoming
     uri = (pi.get("caller_uri") if pi.get("active") else None) or sip.call_state.get("original_target")
     return panel_id(uri)
+
+
+def _is_incoming_call(early: bool = False) -> bool:
+    """True only during an unanswered incoming ring preview (183 early media).
+
+    Once 200 OK answers a ring, panels like the 40517 honour b=AS:256 and
+    switch from 720x576@25fps to 320x240@15fps — the same active-call profile
+    as an outgoing view — so post-answer SPS/PPS belong under the bare panel
+    key, never under ``<panel>:ring``.
+    """
+    if early:
+        return True
+    from . import sip_client as sip
+    return bool(sip.pending_incoming.get("active"))
 
 
 async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=None,
@@ -1077,19 +1182,35 @@ async def setup_media(remote_sdp, local_crypto_key=None, local_video_crypto_key=
         audio_proto.tx_buf.clear()
         audio_proto.tx_count = 0
         # La targa dice sendonly/inactive: non vuole ricevere la nostra voce.
-        audio_proto.tx_enabled = not early and audio.get("dir") not in ("sendonly", "inactive")
+        # Kept separately from `early` so enable_tx() on answer preserves it.
+        audio_proto._tx_allowed = audio.get("dir") not in ("sendonly", "inactive")
+        audio_proto.tx_enabled = not early and audio_proto._tx_allowed
         _LOGGER.info("Audio: dir=%s fmts=%s tx=%s", audio.get("dir", "sendrecv"),
                      fmts, audio_proto.tx_enabled)
         audio_proto.send_stun()
         rtcp_lines.append(("audio", RTP_AUDIO_PORT, aip, audio["port"], remote_audio_key))
         _mode = "SRTP" if audio_proto.srtp_rx else "RTP"
         await broadcast("log", f"Audio {_mode} → {aip}:{audio['port']}")
+    elif audio_proto:
+        # Audio line removed or refused (m=audio 0 or unsupported crypto suite
+        # on re-INVITE): clear remote target, SRTP keys, and TX permission so
+        # _tx_loop never keeps transmitting audio to the previous destination.
+        audio_proto.remote_addr = None
+        audio_proto.tx_enabled = False
+        audio_proto._tx_allowed = False
+        audio_proto.tx_buf.clear()
+        audio_proto.pkt_count = 0
+        audio_proto._a_ssrc = audio_proto._a_next = audio_proto._a_last = None
+        audio_proto._a_buf.clear()
+        audio_proto._a_late = 0
+        audio_proto.srtp_rx = None
+        audio_proto.srtp_tx = None
 
     if video.get("port") and not video.get("refused") and video_proto:
         vip = video.get("ip", remote_ip)
         video_proto.remote_addr = (vip, video["port"])
-        # Reset ALL state for new call (tranne SPS/PPS: vedi __init__, per targa)
-        video_proto.set_panel(_current_panel())
+        # Reset ALL state for new call (tranne SPS/PPS: vedi __init__, per targa e direzione)
+        video_proto.set_panel(_current_panel(), incoming=_is_incoming_call(early))
         video_proto.pkt_count = 0
         video_proto._fua_buf = bytearray()
         video_proto._fua_started = False
@@ -1162,7 +1283,16 @@ def _forget_video(vp) -> None:
 def enable_tx():
     """Risposta a uno squillo con anteprima: da qui si manda anche la voce."""
     if audio_proto and audio_proto.remote_addr:
-        audio_proto.tx_enabled = True
+        audio_proto.tx_enabled = bool(getattr(audio_proto, "_tx_allowed", True))
+    panel = getattr(video_proto, "panel", None)
+    if isinstance(panel, str) and panel.endswith(":ring"):
+        # Answering a ring (200 OK) makes panels like the 40517 honour b=AS:256
+        # and switch mid-call from 720x576@25fps to 320x240@15fps. Redirect
+        # subsequent SPS/PPS writes to the bare panel key (keeping _last_sps /
+        # _last_pps intact until the new in-band SPS arrives) so the post-answer
+        # 320x240 SPS never overwrites '<panel>:ring' and turns the next ring's
+        # opening 720x576 IDR snapshot into a corrupt gray blob.
+        video_proto.panel = panel[:-5]
 
 
 async def stop_media():
@@ -1228,22 +1358,21 @@ def close_transports():
         video_proto = None
 
 
-# Cap on queued voice. The pacer sends in real time, so everything queued is
-# delay the person at the panel hears, and it never shrinks back: after one
-# network hiccup a 1 s queue kept the whole rest of the call 1 s late. 80 ms
-# (four packets) holds one of the browser's 43-46 ms bursts plus what is
-# left of the previous one; the oldest audio is dropped first. A frame goes
-# out as soon as 160 bytes are queued.
+# Default cap on queued voice for 20 ms callers and the browser card (43 ms
+# blocks). The pacer sends in real time, so everything queued is delay the
+# person at the panel hears, and it never shrinks back: after one network
+# hiccup a 1 s queue kept the whole rest of the call 1 s late. 80 ms (four
+# packets) holds one of the browser's 43-46 ms bursts plus what is left of the
+# previous one; the oldest audio is dropped first. A frame goes out as soon as
+# 160 bytes are queued.
 #
-# Tried and rejected: a 200 ms cap with a 40 ms pre-buffer after each
-# underrun. The pre-buffer adds 20-40 ms at the start of every talk spurt,
-# and the larger cap lets a standing queue of up to 200 ms build when the
-# phone sends in bursts, which never drains because we send in real time.
-# What it buys is smoother input, but the relay and the panel drop packets
-# anyway (measured while working on the video re-encode), so little of it
-# can be heard. Latency matters more here than an occasional silence frame
-# on an underrun.
-_TX_MAX = 640  # 80 ms of μ-law
+# A HomeKit Home Hub relaying remote calls negotiates 60 ms Opus packets
+# (480 B of μ-law per burst). At 640 B only 20 ms of headroom remained, so any
+# jitter or talk-decoder burst dropped >22% of speech on loopback. Callers
+# with larger packet times pass ``max_bytes=tx_cap_for(ptime_ms)`` so 20 ms
+# callers stay at 80 ms while 60 ms HomeHub bursts get 140 ms (two bursts plus
+# one 20 ms pacer slot).
+_TX_MAX = 640  # 80 ms of μ-law (8 bytes per ms at 8 kHz)
 
 # 20 ms di silenzio PCMU: keepalive quando non c'è voce in coda. La targa
 # chiude un "Vedi esterno" se non riceve RTP per ~10 s, anche se il video
@@ -1255,8 +1384,16 @@ SILENCE_ULAW = ulaw_encode(bytes(320))
 _silence_limit: float | None = None  # vedi setup_media
 
 
-def send_audio(pcm_data: bytes):
-    """PCM16LE 8 kHz (microfono della card, messaggio di assenza) → coda del pacer.
+def tx_cap_for(packet_time_ms: int) -> int:
+    """TX queue cap (bytes of 8 kHz μ-law) for a caller delivering bursts of
+    ``packet_time_ms`` ms (20 ms -> 640 B, 60 ms HomeHub -> 1120 B)."""
+    ptime_bytes = max(0, int(packet_time_ms)) * 8
+    return max(_TX_MAX, ptime_bytes * 2 + 160)
+
+
+def send_audio(pcm_data: bytes, *, max_bytes: int | None = None):
+    """PCM16LE 8 kHz (microfono della card, HomeKit Talk, messaggio di assenza)
+    → coda del pacer.
 
     Fino alla 1.0.9 ogni blocco del browser diventava un pacchetto: 341-371
     campioni (43-46 ms) a raffiche, contro l'a=ptime:20 che offriamo."""
@@ -1264,7 +1401,8 @@ def send_audio(pcm_data: bytes):
         _note_tx_level(pcm_data)
         buf = audio_proto.tx_buf
         buf += ulaw_encode(pcm_data)
-        del buf[:max(0, len(buf) - _TX_MAX)]
+        cap = max(_TX_MAX, max_bytes or 0)
+        del buf[:max(0, len(buf) - cap)]
 
 
 # Livello della voce in uscita, in DEBUG ogni 2 s. Il conteggio `tx=` dice che i
@@ -1374,7 +1512,11 @@ def _send_stun(proto, label: str) -> None:
     """A STUN binding request to the remote media address: it keeps the relay's path open."""
     if not proto.transport or not proto.remote_addr:
         return
-    proto.transport.sendto(rtcp.stun_binding_request(), proto.remote_addr)
+    try:
+        proto.transport.sendto(rtcp.stun_binding_request(), proto.remote_addr)
+    except OSError as err:
+        _LOGGER.debug("STUN %s send failed: %s", label, err)
+        return
     _LOGGER.debug("STUN %s → %s", label, proto.remote_addr)
 
 
@@ -1419,17 +1561,21 @@ async def _audio_broadcast():
     """Forward decoded PCM to browser via WebSocket."""
     try:
         while True:
-            if not audio_proto:
-                await asyncio.sleep(0.5)
-                continue
             try:
-                pcm = await asyncio.wait_for(
-                    audio_proto.audio_buffer.get(), timeout=0.5)
-            except TimeoutError:
-                continue
-            if ws_send_bytes:
-                await ws_send_bytes(b'\x01' + pcm)
+                if not audio_proto:
+                    await asyncio.sleep(0.5)
+                    continue
+                try:
+                    pcm = await asyncio.wait_for(
+                        audio_proto.audio_buffer.get(), timeout=0.5)
+                except TimeoutError:
+                    continue
+                if ws_send_bytes:
+                    await ws_send_bytes(b'\x01' + pcm)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                _LOGGER.error("Audio broadcast error: %s", e)
+                await asyncio.sleep(0.1)
     except asyncio.CancelledError:
         pass
-    except Exception as e:
-        _LOGGER.error("Audio broadcast error: %s", e)

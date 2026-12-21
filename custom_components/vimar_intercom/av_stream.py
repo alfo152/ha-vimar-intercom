@@ -108,10 +108,12 @@ def _write_av_sdp():
     PT/porte devono combaciare con ciò che RTPVideo/RTPAudioProtocol
     inoltrano su 127.0.0.1 (FFMPEG_AV_VIDEO_PORT / FFMPEG_AV_AUDIO_PORT).
     """
-    # Con SPS/PPS già visti ffmpeg decodifica dal primo IDR, invece di
-    # aspettarne uno che li porti in banda (sulla 40515 ~8 s, oltre la chiamata).
+    # Con SPS/PPS già visti per questa stessa targa e direzione (own_only=True)
+    # ffmpeg decodifica dal primo IDR; mai prestare SPS/PPS di un'altra targa o
+    # direzione (es. 320x240 di una vista in uscita su uno squillo 720x576 con
+    # -c:v copy, che corromperebbe l'MPEG-TS).
     sprop = ""
-    if media.video_proto and (ps := media.video_proto.sps_pps()):
+    if media.video_proto and (ps := media.video_proto.sps_pps(own_only=True)):
         sprop = ";sprop-parameter-sets=" + ",".join(base64.b64encode(n).decode() for n in ps)
     sdp = (
         "v=0\r\n"
@@ -228,8 +230,12 @@ async def _start_av_ffmpeg_locked():
     _av_stopping = False
 
     loop = asyncio.get_running_loop()
+    written = loop.run_in_executor(None, _write_av_sdp)
     try:
-        sdp_path = _av_sdp_file = await loop.run_in_executor(None, _write_av_sdp)
+        sdp_path = _av_sdp_file = await asyncio.shield(written)
+    except asyncio.CancelledError:
+        written.add_done_callback(homekit_audio._unlink_when_written)
+        raise
     except Exception as e:
         _LOGGER.error("AV SDP write error: %s", e)
         return

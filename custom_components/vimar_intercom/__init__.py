@@ -40,6 +40,9 @@ _LOGGER = logging.getLogger(__name__)
 
 # Per-client WebSocket queue: ~2.5 s of voice and video (50 audio + ~50 NAL a second).
 WS_CLIENT_QUEUE = 256
+# Bound per-client JSON control sends so a half-open mobile/cellular WebSocket
+# cannot stall ring/call broadcasts or delay ring callbacks until TCP times out.
+WS_CONTROL_SEND_TIMEOUT = 1.0
 
 # Buffer interno dei log e inoltro al log di HA: vedi log_buffer.py.
 _log_buffer.install()
@@ -267,15 +270,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 queue.put_nowait(json.dumps({"type": "video_ts", "t": int(time.monotonic() * 1000)}))
             queue.put_nowait(data)
 
+    async def _close_dropped(ws):
+        close = getattr(ws, "close", None)
+        if close is None or getattr(ws, "closed", False):
+            return
+        try:
+            await asyncio.wait_for(close(), timeout=WS_CONTROL_SEND_TIMEOUT)
+        except Exception:  # noqa: BLE001 - best-effort close of stalled client
+            pass
+
     async def _broadcast(data: dict):
+        targets = list(audio_ws_clients)
+        if not targets:
+            return
         text = json.dumps(data)
         dead = set()
-        for ws in list(audio_ws_clients):
+
+        async def _send_one(ws):
             try:
-                await ws.send_str(text)
-            except Exception:
+                await asyncio.wait_for(ws.send_str(text), timeout=WS_CONTROL_SEND_TIMEOUT)
+            except Exception:  # noqa: BLE001 - dead or stalled client is dropped
                 dead.add(ws)
-        audio_ws_clients.difference_update(dead)
+
+        await asyncio.gather(*(_send_one(ws) for ws in targets))
+        if dead:
+            audio_ws_clients.difference_update(dead)
+            # Close dropped sockets too: a client timed out on send_str still
+            # holds an open socket, and the card only reconnects on `onclose`.
+            await asyncio.gather(*(_close_dropped(ws) for ws in dead))
 
     # Wire up audio broadcast to WebSocket clients
     media.ws_send_bytes = _ws_send_bytes

@@ -505,3 +505,24 @@ def test_200_non_inviato_diffonde_ring_ended(rete, monkeypatch):
     monkeypatch.setattr(sip, "send", _boom)
     ok, _ = asyncio.run(sip.do_answer_incoming())
     assert not ok and eventi[-1:] == ["ring_ended"]
+
+
+def test_early_media_sets_up_before_sending_183(rete, monkeypatch):
+    """Matching #130 in do_call: setup_media runs BEFORE 183 leaves so the
+    panel's opening SPS/PPS/IDR packets are not dropped while setup_media awaits."""
+    order = []
+    real_send = sip.send
+    real_setup = mh.setup_media
+
+    async def rec_send(msg):
+        order.append("send:" + msg.split("\r\n", 1)[0])
+        await real_send(msg)
+
+    async def rec_setup(*a, **k):
+        order.append("setup_media")
+        await real_setup(*a, **k)
+
+    monkeypatch.setattr(sip, "send", rec_send)
+    monkeypatch.setattr(mh, "setup_media", rec_setup)
+    asyncio.run(sip.handle_incoming_invite(INVITE))
+    assert order == ["setup_media", "send:SIP/2.0 183 Session Progress"]

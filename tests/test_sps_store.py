@@ -42,7 +42,7 @@ def test_round_trip_per_targa_e_sprop_alla_prima_av(monkeypatch, tmp_path):
         vp._emit_nal(SPS)
         assert store.saves == 0, "salvato con il solo SPS"
         vp._emit_nal(PPS)
-        assert store.data == {"panels": {"55001": {"sps": b64(SPS), "pps": b64(PPS)}}} and store.saves == 1
+        assert store.data == {"panels": {"55001": {"sps": b64(SPS), "pps": b64(PPS)}}, "by_direction": True} and store.saves == 1
         vp._emit_nal(SPS)
         vp._emit_nal(PPS)
         assert store.saves == 1, "risalvati gli stessi"
@@ -224,3 +224,171 @@ def test_the_panel_id_is_the_user_of_the_uri_not_its_port():
     assert media.panel_id("sips:55001@[fe80::1]:5061") == "55001"
     assert media.panel_id("sip:55001;user=phone@example.invalid") == "55001"
     assert media.panel_id("") is None and media.panel_id(None) is None
+
+
+def test_ring_and_outgoing_view_sps_are_isolated_per_panel(monkeypatch):
+    """On a 40517, outgoing views obey b=AS:256 (320x240) while incoming rings
+    ignore it (720x576). Keeping separate keys ('55001' vs '55001:ring') stops
+    the two resolutions from poisoning each other's sprop-parameter-sets."""
+    sps_view, pps_view = SPS, PPS
+    sps_ring, pps_ring = SPS + b"\x77", PPS + b"\x88"
+
+    async def s():
+        store = FakeStore()
+        vp = media.RTPVideoProtocol()
+        monkeypatch.setattr(media, "video_proto", vp)
+        await media.restore_sps_pps(store)
+
+        # Outgoing view learns 320x240 under "55001".
+        vp.set_panel("55001", incoming=False)
+        vp._emit_nal(sps_view)
+        vp._emit_nal(pps_view)
+        assert vp.sps_pps(own_only=True) == (sps_view, pps_view)
+
+        # First incoming ring on the same panel: own_only=True must NOT borrow
+        # the outgoing 320x240 SPS; own_only=False (snapshot fallback) may.
+        vp.set_panel("55001", incoming=True)
+        assert vp.sps_pps(own_only=True) is None
+        assert vp.sps_pps(own_only=False) == (sps_view, pps_view)
+
+        # Ring learns its own 720x576 SPS/PPS under "55001:ring".
+        vp._emit_nal(sps_ring)
+        vp._emit_nal(pps_ring)
+        assert vp.sps_pps(own_only=True) == (sps_ring, pps_ring)
+        assert vp.sps_pps_of("55001", incoming=False) == (sps_view, pps_view)
+        assert vp.sps_pps_of("55001", incoming=True) == (sps_ring, pps_ring)
+
+        # Reload from storage: both directions survive independently.
+        vp2 = media.RTPVideoProtocol()
+        monkeypatch.setattr(media, "video_proto", vp2)
+        await media.restore_sps_pps(FakeStore(store.data))
+        assert vp2.sps_pps_of("55001", incoming=False) == (sps_view, pps_view)
+        assert vp2.sps_pps_of("55001", incoming=True) == (sps_ring, pps_ring)
+
+        # /av SDP must use own_only=True so a first 720x576 ring on another
+        # panel never embeds a 320x240 outgoing view's sprop-parameter-sets.
+        import os as _os
+        vp2.set_panel("55001", incoming=True)
+        p1 = av_stream._write_av_sdp()
+        try:
+            with open(p1) as f:
+                assert f"sprop-parameter-sets={b64(sps_ring)},{b64(pps_ring)}" in f.read()
+        finally:
+            _os.unlink(p1)
+        vp2.set_panel("55999", incoming=True)
+        p2 = av_stream._write_av_sdp()
+        try:
+            with open(p2) as f:
+                assert "sprop-parameter-sets=" not in f.read()
+        finally:
+            _os.unlink(p2)
+
+    asyncio.run(s())
+
+
+def test_restore_sps_pps_delayed_save_survives_video_proto_unload(monkeypatch):
+    """The delayed save callback must bind its originating video_proto locally
+    so unloading (media.video_proto = None) before the 5 s timer fires never
+    raises AttributeError."""
+    saved_fn = []
+
+    class DelayStore:
+        async def async_load(self):
+            return None
+
+        def async_delay_save(self, fn, _delay):
+            saved_fn.append(fn)
+
+    vp = media.RTPVideoProtocol()
+    monkeypatch.setattr(media, "video_proto", vp)
+    asyncio.run(media.restore_sps_pps(DelayStore()))
+    vp.set_panel("55001")
+    vp._emit_nal(SPS)
+    vp._emit_nal(PPS)
+    assert len(saved_fn) == 1
+    monkeypatch.setattr(media, "video_proto", None)
+    data = saved_fn[0]()
+    assert data == {"panels": {"55001": {"sps": b64(SPS), "pps": b64(PPS)}}, "by_direction": True}
+
+
+def test_legacy_store_without_direction_marker_does_not_poison_outgoing_view(monkeypatch):
+    """Upgrading from a pre-PR store (bare panel keys with no 'by_direction' flag)
+    where the last learned entry came from a 720x576 incoming ring must NOT seed
+    an outgoing 320x240 view's own_only=True SPS/PPS. It falls back to the generic
+    snapshot key ('') until each direction learns its own in-band parameters."""
+    sps_ring, pps_ring = SPS + b"\x77", PPS + b"\x88"
+    sps_view, pps_view = SPS + b"\x11", PPS + b"\x22"
+
+    async def s():
+        legacy = {"panels": {"55001": {"sps": b64(sps_ring), "pps": b64(pps_ring)}}}
+        store = FakeStore(legacy)
+        vp = media.RTPVideoProtocol()
+        monkeypatch.setattr(media, "video_proto", vp)
+        await media.restore_sps_pps(store)
+
+        vp.set_panel("55001", incoming=False)
+        assert vp.sps_pps(own_only=True) is None, "legacy bare key must not poison outgoing own_only"
+        assert vp.sps_pps(own_only=False) == (sps_ring, pps_ring), "snapshot fallback still works"
+
+        # Once the outgoing view learns its real 320x240 SPS/PPS, by_direction=True
+        # is persisted and subsequent reloads restore it directly.
+        vp._emit_nal(sps_view)
+        vp._emit_nal(pps_view)
+        assert store.data["by_direction"] is True
+        vp2 = media.RTPVideoProtocol()
+        monkeypatch.setattr(media, "video_proto", vp2)
+        await media.restore_sps_pps(FakeStore(store.data))
+        assert vp2.sps_pps_of("55001", incoming=False) == (sps_view, pps_view)
+
+    asyncio.run(s())
+
+
+def test_answering_ring_does_not_overwrite_ring_sps_with_post_answer_resolution(monkeypatch):
+    """Consecutive rings on a 40517: ring 1 starts at 720x576 (183 early media,
+    key '55001:ring'), then 200 OK enables TX and makes the panel switch to
+    320x240 under b=AS:256. enable_tx() must move storage to bare '55001' so
+    the post-answer 320x240 SPS never poisons '55001:ring' and corrupts ring 2's
+    opening 720x576 HomeKit preview snapshot into a gray blob."""
+    sps_ring, pps_ring = SPS + b"\x77", PPS + b"\x88"
+    sps_post_answer, pps_post_answer = SPS + b"\x11", PPS + b"\x22"
+
+    async def s():
+        from custom_components.vimar_intercom import sip_client as sip
+
+        store = FakeStore()
+        vp = media.RTPVideoProtocol()
+        monkeypatch.setattr(media, "video_proto", vp)
+        await media.restore_sps_pps(store)
+
+        # Ring 1 preview (183): learns 720x576 under "55001:ring".
+        vp.set_panel("55001", incoming=True)
+        vp._emit_nal(sps_ring)
+        vp._emit_nal(pps_ring)
+        assert vp.sps_pps_of("55001", incoming=True) == (sps_ring, pps_ring)
+
+        # Ring 1 answered (200 OK): enable_tx() redirects future SPS writes to
+        # bare "55001" while preserving current _last_sps until the switch lands.
+        media.enable_tx()
+        assert vp.panel == "55001"
+        assert vp.sps_pps(own_only=True) == (sps_ring, pps_ring)
+
+        # Panel switches to 320x240 after 200 OK: stored under "55001", NOT ":ring".
+        vp._emit_nal(sps_post_answer)
+        vp._emit_nal(pps_post_answer)
+        assert vp.sps_pps_of("55001", incoming=False) == (sps_post_answer, pps_post_answer)
+        assert vp.sps_pps_of("55001", incoming=True) == (sps_ring, pps_ring)
+
+        # Ring 2 starts immediately after: loads pure 720x576 SPS from "55001:ring".
+        vp.set_panel("55001", incoming=True)
+        assert vp.sps_pps(own_only=True) == (sps_ring, pps_ring)
+        assert vp.sps_pps(own_only=False) == (sps_ring, pps_ring)
+
+        # _is_incoming_call(early=False) returns False for an already-answered
+        # incoming call (pending_incoming closed, call_state["incoming"]=True).
+        monkeypatch.setitem(sip.pending_incoming, "active", False)
+        monkeypatch.setitem(sip.call_state, "incoming", True)
+        assert media._is_incoming_call(early=True) is True
+        assert media._is_incoming_call(early=False) is False
+
+    asyncio.run(s())
+

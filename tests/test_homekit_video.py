@@ -232,6 +232,24 @@ class TestWhatThePhoneTellsUs:
         assert dv.stats["keyframe_requests"] == 1
         assert dv.stats["rtcp_in"] == {"PLI": 1}
 
+    def test_tmmbr_bitrate_is_parsed_and_reported(self, rig):
+        """RFC 5104 §4.2.1.1: TMMBR carries exp/mantissa bitrate requests;
+        DirectVideo parses the lowest ceiling for our SSRC and fires on_tmmbr."""
+        dv, _received, _run, phone, ours, loop = rig
+        seen = []
+        dv.on_tmmbr = seen.append
+        # Encode 128000 bps = 1000 << 7 (exp=7, mantissa=1000, overhead=20)
+        word = (7 << 26) | (1000 << 9) | 20
+        # Also include an entry for another SSRC (must be ignored)
+        fci = struct.pack("!IIII", 0x9999, (1 << 26) | (500 << 9), SSRC, word)
+        # RTCP RTPFB fmt=3 (TMMBR), length = (12 + 16)/4 - 1 = 6
+        tmmbr = struct.pack("!BBHII", 0x83, 205, 6, 0x5555, 0) + fci
+        phone.sendto(dv.phone_rtcp.protect(tmmbr), ours)
+        loop.run_until_complete(asyncio.sleep(0.05))
+        assert dv.stats["rtcp_in"] == {"TMMBR": 1}
+        assert dv.stats["tmmbr_last_kbps"] == 128
+        assert seen == [128]
+
 
 class TestWhereThePacketsGoMissing:
     """On 26 September: 13 PLIs in one view, the passing car moving in jerks.
@@ -443,3 +461,219 @@ def test_a_new_stream_before_any_packet_went_out_starts_at_our_base(rig):
     run(dv.on_live, panel(40, 7000, P1, marker=True, ssrc=0x22222222))
     rtp, _ = received()
     assert len(rtp) == 1 and ts(rtp[0]) == dv._ts_base
+
+
+def test_reordered_packet_before_ssrc_switch_never_reuses_srtp_seq(rig):
+    """A late reordered packet right before an SSRC switch must not pull
+    _last_seq/_last_ts backwards, or _follow_new_stream reuses already-encrypted
+    SRTP sequence numbers (AES-CTR IV reuse + libsrtp replay drops)."""
+    dv, received, run, *_ = rig
+    run(dv.begin, BACKLOG, [])                      # panel seq 100..105, ts 9000..21000
+    run(dv.on_live, panel(106, 27000, P1, marker=True))
+    # Late fragment of frame 9000 arrives out of order just before SSRC switch.
+    run(dv.on_live, panel(99, 9000, SPS))
+    # Now panel switches to a new SSRC.
+    run(dv.on_live, panel(1, 500, SPS, ssrc=0x22222222))
+    run(dv.on_live, panel(2, 500, PPS, ssrc=0x22222222))
+    rtp, _ = received()
+    seqs = [seq(p) for p in rtp]
+    # Every sequence number emitted to the phone is unique (zero SRTP IV reuse),
+    # and the new SSRC continues strictly past the highest seq emitted before it.
+    assert len(seqs) == len(set(seqs)), f"reused SRTP sequence numbers: {seqs}"
+    old_max_seq = seq(rtp[6])                       # panel 106 (highest before switch)
+    new_first_seq = seq(rtp[8])                     # new SSRC seq 1
+    assert (new_first_seq - old_max_seq) & 0xFFFF == 1
+    assert (ts(rtp[8]) - ts(rtp[6])) & 0xFFFFFFFF == 6000
+
+
+def test_rr_cumulative_lost_handles_signed_24bit_negative(rig):
+    """RFC 3550 §6.4.1 cumulative_lost is a signed 24-bit integer (negative on
+    duplicate packets), not an unsigned 16-million count."""
+    dv, _received, _run, phone, ours, loop = rig
+    neg3 = (-3).to_bytes(3, "big", signed=True)
+    block = struct.pack("!IB", SSRC, 0) + neg3 + struct.pack("!IIII", 100, 90, 0, 0)
+    rr = struct.pack("!BBHI", 0x81, 201, 7, 0x5555) + block
+    phone.sendto(dv.phone_rtcp.protect(rr), ours)
+    loop.run_until_complete(asyncio.sleep(0.05))
+    assert dv.stats["rr_cumulative_lost"] == -3
+
+
+def test_rtp_payload_strips_padding_and_rejects_malformed_extension():
+    """DirectVideo.rtp_payload must strip P=1 padding and reject truncated X=1
+    extensions or zero-length padding instead of forwarding garbage."""
+    padded = struct.pack("!BBHII", 0xA0, 96, 1, 9000, 1) + b"\x41\xaa\xbb" + b"\x00\x00\x03"
+    assert video.rtp_payload(padded) == b"\x41\xaa\xbb"
+    zero_pad = struct.pack("!BBHII", 0xA0, 96, 1, 9000, 1) + b"\x41\xaa\x00"
+    assert video.rtp_payload(zero_pad) == b""
+    trunc_ext = struct.pack("!BBHII", 0x90, 96, 1, 9000, 1) + b"\xbe\xde"
+    assert video.rtp_payload(trunc_ext) == b""
+
+
+def test_udp_oserror_does_not_crash_direct_video(rig):
+    """Transient OSError on sendto must not crash RTP, SR, NACK, or BYE."""
+    dv, _received, run, *_ = rig
+
+    class BrokenTr:
+        def sendto(self, _d, _a):
+            raise OSError("network unreachable")
+
+        def close(self):
+            pass
+
+    real_tr = dv._tr
+    dv._tr = BrokenTr()
+    try:
+        dv._sent[10] = b"pkt"
+        dv._last_ts = 9000
+        dv._last_wall = 1.0
+        dv._send(panel(1, 9000, P1), 9000, 11)
+        assert dv._last_seq == 11, "SRTP sequence still advanced on OSError"
+        dv._send_sr()
+        dv._on_nack(struct.pack("!HH", 10, 0))
+        dv.send_bye()
+    finally:
+        dv._tr = real_tr
+
+
+def test_tmmbr_tracks_min_and_last_and_logs_on_stop(rig, caplog):
+    """DirectVideo records both minimum and latest TMMBR bitrates and prints
+    them in its close summary for live cellular diagnostics."""
+    import logging
+
+    dv, _received, _run, phone, ours, loop = rig
+    caplog.set_level(logging.INFO, logger=video.__name__)
+
+    def send_tmmbr(kbps: int):
+        bps = kbps * 1000
+        exp = 0
+        mant = bps
+        while mant > 0x1FFFF:
+            mant >>= 1
+            exp += 1
+        word = (exp << 26) | (mant << 9)
+        pkt = struct.pack("!BBHIIII", 0x83, 205, 4, 0x5555, 0, SSRC, word)
+        phone.sendto(dv.phone_rtcp.protect(pkt), ours)
+
+    send_tmmbr(200)
+    send_tmmbr(96)
+    send_tmmbr(150)
+    loop.run_until_complete(asyncio.sleep(0.05))
+    assert dv.stats["tmmbr_min_kbps"] == 96
+    assert dv.stats["tmmbr_last_kbps"] == 150
+    loop.run_until_complete(dv.stop())
+    assert "TMMBR min=96k last=150k" in caplog.text
+
+
+def test_same_ssrc_clock_jump_and_reset_reanchor_smoothly(rig, monkeypatch, caplog):
+    """Same-SSRC encoder clock jumps (+20 s) or resets to 0 must re-anchor
+    DirectVideo smoothly to wall-clock elapsed time instead of spiking RR jitter
+    or dropping all subsequent frames as 'late'; late pre-jump stragglers drop."""
+    import logging
+
+    dv, received, run, phone, ours, loop = rig
+    caplog.set_level(logging.DEBUG, logger=video.__name__)
+    clock = [100.0]
+
+    def at(t: float, fn, *args):
+        clock[0] = t
+        with monkeypatch.context() as mp:
+            mp.setattr(video.time, "monotonic", lambda: clock[0])
+            run(fn, *args)
+
+    at(100.0, dv.begin, BACKLOG, [])
+    t1 = 100.0 + 1 / 15
+    at(t1, dv.on_live, panel(106, 27000, P1, marker=True))
+
+    # Same-SSRC +20 s jump after 0.8 s pause (6 missed packets): re-anchors to +0.8 s.
+    jumped = 27000 + 20 * 90000
+    at(t1 + 0.8, dv.on_live, panel(113, jumped, IDR_A))
+    at(t1 + 0.8, dv.on_live, panel(114, jumped, IDR_B, marker=True))
+    # Pre-jump straggler (old seq 107, old ts): dropped cleanly.
+    at(t1 + 0.8, dv.on_live, panel(107, 33000, P2, marker=True))
+    # Next normal frame after jump: +6000 ticks (exact 1/15 s).
+    at(t1 + 0.8 + 1 / 15, dv.on_live, panel(115, jumped + 6000, P1, marker=True))
+    # Same-SSRC backward reset to 0 after 0.5 s: re-anchors instead of freezing.
+    at(t1 + 0.8 + 1 / 15 + 0.5, dv.on_live, panel(118, 0, P2, marker=True))
+
+    rtp, _ = received()
+    assert dv.stats["late_dropped"] == 1
+    # 6 backlog + 1 live + 2 jumped IDR + 1 next + 1 reset = 11 sent
+    assert len(rtp) == 11
+    t_live = ts(rtp[6])
+    t_jump_a, t_jump_b = ts(rtp[7]), ts(rtp[8])
+    t_next = ts(rtp[9])
+    t_reset = ts(rtp[10])
+    assert t_jump_a == t_jump_b
+    assert (t_jump_a - t_live) & 0xFFFFFFFF == int(0.8 * 90000)
+    assert (t_next - t_jump_b) & 0xFFFFFFFF == 6000
+    assert (t_reset - t_next) & 0xFFFFFFFF == int(0.5 * 90000)
+    assert "clock jumped by" in caplog.text
+
+    # High RR jitter peak (>250 ms) is logged at DEBUG for live diagnostics.
+    block = (struct.pack("!IB", SSRC, 0) + (0).to_bytes(3, "big")
+             + struct.pack("!IIII", 0, 500 * 90, 0, 0))
+    rr = struct.pack("!BBHI", 0x81, 201, 7, 0x5555) + block
+    phone.sendto(dv.phone_rtcp.protect(rr), ours)
+    loop.run_until_complete(asyncio.sleep(0.05))
+    assert "RR jitter peak 500 ms" in caplog.text
+
+
+def test_network_stall_and_delayed_burst_does_not_shift_clock(rig, monkeypatch, caplog):
+    """A 2 s network stall followed by the delayed frames arriving in a burst
+    must NOT trigger clock re-anchoring (which would push video ~2 s ahead for
+    the rest of the call). Also verifies a missing-frame hole inside a delayed
+    burst does not re-anchor, while an early reset-to-0 (<1.5 s) still does."""
+    import logging
+
+    dv, received, run, _phone, _ours, _loop = rig
+    caplog.set_level(logging.INFO, logger=video.__name__)
+    clock = [100.0]
+
+    def at(t: float, fn, *args):
+        clock[0] = t
+        with monkeypatch.context() as mp:
+            mp.setattr(video.time, "monotonic", lambda: clock[0])
+            run(fn, *args)
+
+    # Start clean on live frames at 25 fps (3600 ticks / 40 ms per frame).
+    at(100.00, dv.begin, [], [])
+    at(100.00, dv.on_live, panel(100, 900_000, IDR_A, marker=True))
+    # Slightly early packet (+10 ms ahead of baseline) gently tracks oscillator.
+    at(100.03, dv.on_live, panel(101, 903_600, P1, marker=True))
+    at(100.08, dv.on_live, panel(102, 907_200, P2, marker=True))
+
+    # 2.0 s network stall: 50 queued frames (100.12 .. 102.08) arrive in 50 ms.
+    for i in range(1, 51):
+        at(102.08 + i * 0.001, dv.on_live, panel(102 + i, 907_200 + i * 3600, P1, marker=True))
+
+    # 4.0 s stall followed by a delayed burst containing a 2.0 s missing-frame hole:
+    # the jump from +40 ms to +2.04 s is still behind wall clock, so no re-anchor.
+    at(106.13, dv.on_live, panel(153, 907_200 + 51 * 3600, P2, marker=True))
+    at(106.131, dv.on_live, panel(154, 907_200 + 101 * 3600, P1, marker=True))
+    at(106.14, dv.on_live, panel(155, 907_200 + 150 * 3600, P2, marker=True))
+
+    rtp, _ = received()
+    assert "clock jumped by" not in caplog.text
+    assert dv.stats["late_dropped"] == 0
+    # Unshifted timestamps: frame 152 (index 52) is exactly +50*3600 ticks after frame 102 (index 2).
+    assert (ts(rtp[52]) - ts(rtp[2])) & 0xFFFFFFFF == 50 * 3600
+    assert (ts(rtp[55]) - ts(rtp[2])) & 0xFFFFFFFF == 150 * 3600
+
+    # Early reset to 0 (<1.5 s after start on a fresh DirectVideo): must re-anchor
+    # instead of dropping every subsequent frame under delta > 0x7FFFFFFF.
+    dv._panel_ssrc = None
+    dv._anchor = None
+    dv._last_ts = None
+    dv._last_pkt_mono = None
+    dv._clock_base_ts = None
+    dv._clock_base_at = None
+    dv._panel_max_seq = None
+    dv._ts_map.clear()
+    at(200.0, dv.on_live, panel(1, 50_000, IDR_A, marker=True))
+    at(200.5, dv.on_live, panel(2, 95_000, P1, marker=True))
+    at(200.6, dv.on_live, panel(3, 0, P2, marker=True))
+    rtp2, _ = received()
+    assert len(rtp2) == 3
+    assert "clock jumped by" in caplog.text
+    assert (ts(rtp2[2]) - ts(rtp2[1])) & 0xFFFFFFFF == int(0.1 * 90000)
+

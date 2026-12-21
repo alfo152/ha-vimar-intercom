@@ -50,15 +50,32 @@ class RingMedia:
         Aspetta quanto dura lo squillo (non i soliti 6 s): un primo IDR senza SPS/PPS in
         banda (né in cache) va scartato, e il prossimo buono può arrivare più tardi (targa
         40515: SPS ogni ~6 s) — sempre entro lo squillo, perché wait_frame esce comunque
-        appena il grabber muore (fine squillo/chiamata, frame_grabber.stop)."""
+        appena il grabber muore (fine squillo/chiamata, frame_grabber.stop).
+
+        ``_ring_gen`` (monotonic per ring) stops an older ring's write from overwriting
+        ``ultimo_squillo.jpg`` after a newer ring arrives. ``_photo_gen`` (also bumped
+        when the ring ends or an unrelated outgoing call starts) stops the
+        post-``SNAPSHOT_DELAY`` refinement from capturing a frame from a later
+        outgoing live view.
+        """
+        gen = getattr(self, "_ring_gen", 0)
+        photo_gen = getattr(self, "_photo_gen", 0)
         jpeg = await frame_grabber.wait_frame(timeout=sip.RING_MAX_S)
         if not jpeg:
             _LOGGER.warning("Foto squillo: nessuna immagine (anteprima video non arrivata)")
             return
+        if gen != getattr(self, "_ring_gen", gen):
+            return
         if not await self._write_photo(name, jpeg) or not R.SNAPSHOT_DELAY:
             return
         await asyncio.sleep(R.SNAPSHOT_DELAY)
+        if (gen != getattr(self, "_ring_gen", gen)
+                or photo_gen != getattr(self, "_photo_gen", photo_gen)):
+            return
         better = await frame_grabber.wait_frame(after=1)
+        if (gen != getattr(self, "_ring_gen", gen)
+                or photo_gen != getattr(self, "_photo_gen", photo_gen)):
+            return
         if better and better != jpeg:
             await self._write_photo(name, better)
 
@@ -74,8 +91,14 @@ class RingMedia:
         self._touch()
         return True
 
-    def _clip_done(self, path: str | None) -> None:
-        """Clip dello squillo chiuso (frame_grabber.record); None se non c'è stato video."""
+    def _clip_done(self, path: str | None, gen: int | None = None) -> None:
+        """Clip dello squillo chiuso (frame_grabber.record); None se non c'è stato video.
+
+        ``gen`` guards against a slow AAC remux from an earlier ring overwriting
+        ``last_clip`` after a newer ring has started.
+        """
+        if gen is not None and gen != getattr(self, "_ring_gen", gen):
+            return
         if path:
             self.stats.update(last_clip=os.path.basename(path), last_clip_path=path)
             self._touch()

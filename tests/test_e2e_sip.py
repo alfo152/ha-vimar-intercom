@@ -1524,3 +1524,24 @@ def test_av_aperto_dall_utente_dopo_la_chiamata_richiama(monkeypatch):
             rig.bye(rig.peer.got(is_("INVITE"))[1])
             await asyncio.wait_for(t, 5)
     run(s())
+
+
+def test_bye_sfidato_con_407_si_autentica_e_chiude(monkeypatch):
+    """Sul cloud Flexisip sfida anche il BYE con 407: do_hangup deve rispondere
+    alla sfida con Proxy-Authorization e ottenere 200 OK invece di lasciare la
+    targa occupata fino al timeout."""
+    async def s():
+        async with Rig(monkeypatch, "tls") as rig:
+            await rig.register()
+            rig.peer.bye_auth = True
+            rig.peer.on_invite = answer_200
+            assert (await rig.hub.async_call())[0]
+            sip._proxy_challenge = None  # forza la sfida 407 sul BYE
+            await rig.hub.async_hangup()
+            # Attende il secondo BYE autenticato e il 200 OK del peer.
+            await wait_until(lambda: len(rig.peer.got(is_("BYE"))) == 2, 5)
+            byes = rig.peer.got(is_("BYE"))
+            assert "proxy-authorization" not in byes[0].hdrs
+            assert "proxy-authorization" in byes[1].hdrs
+            assert check_digest(byes[1], "BYE", byes[1].h("proxy-authorization"))
+    run(s())

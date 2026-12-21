@@ -35,6 +35,11 @@ STREAM_HANGUP_DELAY = 30
 # Chi apre la camera senza aver guardato /av alla fine (dashboard dopo la card,
 # HomeKit) chiama anche entro il minuto.
 AUTO_CALL_COOLDOWN = 60
+# After another device (indoor Tab, VIEW app) answers a ring, hold automatic
+# calls (including HomeKit notification taps with reflex_guard=False) for a
+# short settle window so HA does not INVITE the busy entrance panel right
+# into their live conversation. Explicit calls and new rings are unaffected.
+RING_ELSEWHERE_SETTLE = 15.0
 # Tetto del clip dello squillo (video dell'anteprima e, se rispondiamo noi, della chiamata).
 CLIP_MAX_S = 60
 # The longest a view opening during an automatic hang-up waits for it.
@@ -178,6 +183,12 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         self._away_task: asyncio.Task | None = None
         # Registro squilli: aggiornamenti in ordine di richiesta (l'executor non lo garantisce).
         self._ring_log_lock = asyncio.Lock()
+        # Monotonic ring/media generations: _ring_gen advances on each new ring
+        # (guarding delayed ring photos and slow AAC clip remux callbacks), while
+        # _photo_gen also advances when a ring ends or an unrelated outgoing call
+        # begins so SNAPSHOT_DELAY never refines a ring photo from a later live view.
+        self._ring_gen = 0
+        self._photo_gen = 0
         self._auto_ended_at = -1e9  # monotonic: fine dell'ultima chiamata
         # When the last dialog on the line ended (local UDP: the panel needs a
         # few seconds before it answers the next INVITE, see LOCAL_UDP_SETTLE).
@@ -190,6 +201,20 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         self._keyframe_task: asyncio.Task | None = None
         media.request_keyframe = self._request_keyframe  # pacchetto video perso
         self._auto_called = False
+        # True while _do_auto_call is actively running its retries / 404 panel
+        # fallback so an intermediate INVITE failure (calling True -> False)
+        # does not fire _video_ended() and tear down starting HomeKit views
+        # before the hub can place the retry/fallback INVITE. _auto_video_ended
+        # records if a call ended while _auto_attempting was True (e.g. remote
+        # BYE during the post-200 OK keyframe INFO) so _do_auto_call still
+        # notifies views once it returns with no active call.
+        self._auto_attempting = False
+        self._auto_video_ended = False
+        # True when a viewer (HomeKit) answered an incoming ring for viewers
+        # and then closed while another viewer (e.g. /av) was still watching:
+        # once the last viewer disconnects, stream_closed hangs up cleanly
+        # instead of leaving the call open until the 5-minute safety cap.
+        self._answered_for_viewers = False
         self._auto_gen = 0  # which auto-call is the current one (_do_auto_call)
         # A panel call waiting to be tried again (_call_panel): the line is
         # free for 2 s, but a call is coming, for /av and for a new view.
@@ -252,6 +277,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # Call-ID of the last real ring, and whether another device answered it (#164)
         self._ring_cid: str | None = None
         self._ring_elsewhere = False
+        self._ring_elsewhere_at = -1e9
         # HA answered the last ring (Rispondi or the away message). Unlike _ring_answered
         # it lasts until the next ring: a late C;<id>;ANSWERED must not rewrite the outcome.
         self._ring_taken = False
@@ -559,13 +585,17 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # (→ 486 dalla targa ancora occupata → un altro auto-call al retry).
         busy = self._busy_now
         if self._was_busy and not busy:
+            self._answered_for_viewers = False
             self._auto_ended_at = self._dialog_ended_at = time.monotonic()
-            self._video_ended()
+            if getattr(self, "_auto_attempting", False):
+                self._auto_video_ended = True
+            else:
+                self._video_ended()
         self._was_busy = busy
         if self._hanging_up and not busy and self._hangup_settle is None and not R.USE_LOCAL_UDP:
-            # The hang-up has ended the call locally; its BYE may still wait
-            # for an answer that never comes on the cloud. On local UDP the
-            # panel does answer the BYE, and it is busy until it has (#41):
+            # The hang-up has ended the call locally; its BYE (and any 407 auth
+            # retry) may still be in flight on the cloud. On local UDP the
+            # panel answers the BYE, and it is busy until it has (#41):
             # there the guard drops only when the BYE is done
             # (_hangup_finished), still within HANGUP_SETTLE for a view.
             try:
@@ -618,6 +648,13 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         if self._call_in_view:
             return True
         now = time.monotonic()
+        if now - self._ring_elsewhere_at < RING_ELSEWHERE_SETTLE:
+            _LOGGER.info(
+                "Stream opened %.1fs after a ring was answered on another device: "
+                "skipping auto-call to avoid interrupting that call",
+                now - self._ring_elsewhere_at,
+            )
+            return False
         if (reflex_guard and self._viewers_left_at >= self._auto_ended_at
                 and now - self._auto_ended_at < AUTO_CALL_COOLDOWN):
             _LOGGER.info("Stream riaperto subito dopo la fine del precedente: "
@@ -638,6 +675,8 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         gen: the auto-call this is. A failure resets the auto-call flag only
         if no newer auto-call has started meanwhile: it is that one's flag.
         """
+        self._auto_attempting = True
+        self._auto_video_ended = False
         try:
             # Default di do_call: R.INTERCOM, cioè la targa video (camera_target).
             ok, msg = await self._call_panel(None, lambda: self._view_still_waits(gen),
@@ -653,6 +692,10 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                     self._learn_camera_target(alt)
         except Exception as e:  # noqa: BLE001
             ok, msg = False, str(e)
+        finally:
+            self._auto_attempting = False
+            deferred_end = self._auto_video_ended
+            self._auto_video_ended = False
         current = gen is None or gen == self._auto_gen
         if (ok and current and self._stream_viewers == 0 and self._auto_called
                 and self._busy_now and not self._hanging_up
@@ -669,6 +712,14 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             if gen is None or gen == self._auto_gen:
                 self._auto_called = False
             self._auto_ended_at = time.monotonic()
+            if not self._busy_now and not sip.ringing():
+                self._video_ended()
+        elif deferred_end and not self._busy_now and not sip.ringing():
+            # The call connected (200 OK) and then dropped (e.g. panel BYE
+            # while awaiting the initial keyframe INFO) before do_call returned.
+            if current:
+                self._auto_called = False
+            self._video_ended()
 
     async def _call_panel(self, target, still_wanted, **kw) -> tuple[bool, str]:
         """Call a video panel (None: R.INTERCOM). On local UDP: let the panel
@@ -676,6 +727,8 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         LOCAL_UDP_SETTLE), while `still_wanted()`. The cloud call is
         unchanged: at once, 45 s, no retry."""
         if not R.USE_LOCAL_UDP:
+            if not still_wanted():
+                return False, "Not wanted any more"
             return await sip.do_call(target=target, **kw)
         tapped, started = time.monotonic(), None
         tries, last_try = 0, -1e9
@@ -772,25 +825,39 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # Anche mentre collega (calling): chi apre la camera e la richiude prima
         # della risposta (il cloud ci mette anche 15 s) lasciava la chiamata aperta
         # senza spettatori fino al tetto di 5 minuti. do_hangup allora annulla.
-        if self._stream_viewers == 0 and self._auto_called and self._busy_now:
+        if (self._stream_viewers == 0
+                and (self._auto_called or self._answered_for_viewers)
+                and self._busy_now):
+            if self._hangup_task and not self._hangup_task.done():
+                self._hangup_task.cancel()
             self._hangup_task = asyncio.create_task(self._delayed_hangup())
 
     def should_hang_up_for_viewers(self, answered_for_them: bool = False) -> bool:
         """The last viewer is gone: does that end the call?
 
         True with no viewer left, on an auto-call still up, or on a call the
-        caller answered for its viewers (``answered_for_them``). A HomeKit view
-        uses it to hang up at once instead of after STREAM_HANGUP_DELAY."""
+        caller answered for its viewers (``answered_for_them``). If another
+        viewer (e.g. /av) is still watching when a HomeKit view leaves, record
+        ``_answered_for_viewers`` so ``stream_closed`` hangs up once that last
+        viewer disconnects too."""
         if self._stream_viewers:
+            if answered_for_them and self._busy_now:
+                self._answered_for_viewers = True
             return False
-        return answered_for_them or bool(self._auto_called and self._busy_now)
+        return bool(
+            (answered_for_them or self._auto_called or self._answered_for_viewers)
+            and self._busy_now
+        )
 
     async def _delayed_hangup(self):
         try:
             await asyncio.sleep(STREAM_HANGUP_DELAY)
-            if self._stream_viewers == 0 and self._auto_called and self._busy_now:
-                _LOGGER.info("No viewers, hanging up auto-call")
+            if (self._stream_viewers == 0
+                    and (self._auto_called or self._answered_for_viewers)
+                    and self._busy_now):
+                _LOGGER.info("No viewers, hanging up viewer call")
                 self._auto_called = False
+                self._answered_for_viewers = False
                 # From here the hang-up runs to the end. A view opening now
                 # cancels this task, and that used to cut the BYE half way:
                 # in_call stayed true, the panel stayed busy (486 on the next
@@ -855,17 +922,18 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         self._call_timeout_task = asyncio.create_task(self._call_timeout())
 
     def _cancel_call_timeout(self):
-        if self._call_timeout_task:
-            self._call_timeout_task.cancel()
-            self._call_timeout_task = None
+        task, self._call_timeout_task = self._call_timeout_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
 
     async def _call_timeout(self):
         try:
             await asyncio.sleep(MAX_CALL_DURATION)
             if sip.in_call:
                 _LOGGER.info("Max call duration (%ds) reached, hanging up", MAX_CALL_DURATION)
-                self._auto_called = False
-                await sip.do_hangup()
+                # Route through async_hangup so the hang-up guard (_hanging_up)
+                # holds any view opening while this BYE is in flight.
+                await self.async_hangup()
         except asyncio.CancelledError:
             pass
 
@@ -1003,6 +1071,19 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         self._auto_called = False
         media.claim_voice()
 
+    def take_over_call(self) -> bool:
+        """HomeKit Talk spoke while a call is already active (away message
+        playing, or an outgoing auto-call with a limited silence keepalive).
+        Cancels away playback so it will not hang up mid-sentence, lifts the
+        silence limit via media.claim_voice(), and preserves viewer-owned
+        hangup semantics."""
+        took_away = bool(self._away_task and not self._away_task.done())
+        if took_away:
+            self._cancel_away()
+            self._answered_for_viewers = True
+        media.claim_voice()
+        return took_away
+
     async def async_answer(self) -> tuple[bool, str]:
         if self._stop_simulated_ring():
             return False, "Squillo di prova: niente da rispondere"
@@ -1059,14 +1140,17 @@ class VimarIntercomHub(PlantMessages, RingMedia):
 
         Goes through the same guard as the automatic hang-up: a view opening
         meanwhile waits for this call to end instead of joining it. The BYE
-        runs in the background and this returns once the call has ended
-        locally: the cloud never answers a BYE, and waiting for that answer
-        held the caller for 5 s. A hang-up that fails before the call ends
-        locally raises, as before.
+        (including any cloud 407 auth retry) runs in the background and this
+        returns once the call has ended locally, so waiting for the cloud BYE
+        round-trip never stalls the caller for up to 5 s. A hang-up that fails
+        before the call ends locally raises, as before.
         """
         self._auto_called = False  # chiusa da noi: niente riaggancio automatico
+        self._answered_for_viewers = False
+        self._ring_answered = False
         self._explicit_gen += 1   # a panel call waiting for its retry is not retried
         self._cancel_call_timeout()
+        self._cancel_keyframe_loop()
         ended = asyncio.Event()
         done = self._begin_hanging_up()
         bye = self._spawn(self._bye(ended.set), "hang-up")
@@ -1116,7 +1200,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         # OPEN_2F only when the phonebook has none. An explicit command wins.
         if command:
             body, source = command, "explicit"
-        elif not target and R.DOOR_OPEN_CURRENT and (sip.ringing() or (sip.in_call and self._ring_answered)):
+        elif (not target and R.DOOR_OPEN_CURRENT
+              and (sip.ringing() or (sip.in_call and self._ring_answered
+                                     and sip.call_state.get("incoming") is not False))):
             # Behind a gateway the entrance of the call in progress (#186): a real
             # ring, or a ring HA answered. Not our own outgoing calls (a view, the
             # indoor monitor): the gateway's current entrance may be another door.
@@ -1297,39 +1383,56 @@ class VimarIntercomHub(PlantMessages, RingMedia):
 
     async def _handle_broadcast(self, msg_type, msg):
         _LOGGER.debug("[%s] %s", msg_type, msg)
+        if msg_type == "glare_answered_elsewhere":
+            # Glare race: another device won the ring right as our 200 OK
+            # raised in_call. Arm RING_ELSEWHERE_SETTLE so HomeKit / /av will
+            # not immediately INVITE the busy panel, record the ring outcome,
+            # and hang up through async_hangup() so _hanging_up protects views.
+            self._ring_elsewhere = True
+            self._ring_elsewhere_at = time.monotonic()
+            self._log_outcome("answered_elsewhere")
+            await self.async_hangup()
+            return
         self._update_stats(msg_type, msg)
 
         # The end of an earlier call, arriving after another one started
         # (do_hangup broadcasts only after stop_media): stale for the card too,
         # which would close the view of the call that is up.
         stale_end = msg_type == "call_ended" and self._busy_now
-        if msg_type in ("ring", "ring_ended", "call_started", "call_ended", "registered", "error"):
-            # Don't broadcast "ring" to WS clients if we initiated the call
-            if msg_type == "ring" and self._busy_now:
-                pass  # Will be handled below (suppress + decline)
-            elif stale_end:
-                pass
-            elif self._ws_broadcast_fn:
-                try:
-                    payload = {
-                        "type": msg_type, "msg": msg,
-                        "registered": sip.registered, "in_call": sip.in_call,
-                    }
-                    # Include caller URI so clients can identify which panel is ringing
-                    if msg_type == "ring" and sip.pending_incoming.get("caller_uri"):
-                        payload["caller_uri"] = sip.pending_incoming["caller_uri"]
-                    await self._ws_broadcast_fn(payload)
-                except Exception:
-                    _LOGGER.exception("WS broadcast error")
+        # Snapshot the WS payload before mutating state or awaiting I/O so
+        # critical local actions (HomeKit doorbell callbacks, ring photos/clips,
+        # keyframe bursts, call timers) run immediately and cannot be delayed
+        # behind a stalled WebSocket client.
+        ws_payload = None
+        if (self._ws_broadcast_fn
+                and msg_type in ("ring", "ring_ended", "call_started", "call_ended", "registered", "error")
+                and not (msg_type == "ring" and self._busy_now)
+                and not stale_end):
+            ws_payload = {
+                "type": msg_type, "msg": msg,
+                "registered": sip.registered, "in_call": sip.in_call,
+            }
+            # Include caller URI so clients can identify which panel is ringing
+            if msg_type == "ring" and sip.pending_incoming.get("caller_uri"):
+                ws_payload["caller_uri"] = sip.pending_incoming["caller_uri"]
 
         if msg_type == "ring_ended":
             self._cancel_away()  # squillo annullato: niente messaggio per lui
             if not self._busy_now:
+                # Ring preview ended without becoming an answered call: stop any
+                # pending SNAPSHOT_DELAY photo refinement from capturing frames
+                # of a subsequent unrelated outgoing view. Keep _ring_gen intact
+                # so this ring's own MP4/AAC clip still updates last_clip.
+                self._photo_gen += 1
                 self._video_ended()
             # Finita l'anteprima si chiude /av, e go2rtc lo riapre: non è uno spettatore.
             if self._stream_viewers:
                 self._auto_ended_at = time.monotonic()
         elif msg_type == "call_started":
+            if sip.call_state.get("incoming") is False:
+                # An outgoing view started: never let a prior ring's delayed
+                # photo capture overwrite ultimo_squillo.jpg with this view.
+                self._photo_gen += 1
             self._start_call_timeout()
             self._start_keyframe_loop()
         elif stale_end:
@@ -1380,6 +1483,9 @@ class VimarIntercomHub(PlantMessages, RingMedia):
             self._request_keyframe()
 
             if R.SNAPSHOT_DIR:
+                self._ring_gen += 1
+                self._photo_gen += 1
+                ring_gen = self._ring_gen
                 now = datetime.now().astimezone()
                 # Millisecondi: due squilli nello stesso secondo (CANCEL e INVITE nuovo)
                 # restano due voci, ognuna col suo esito e la sua foto.
@@ -1391,7 +1497,11 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                 self._spawn(self._ring_log(lambda rings: rings.append(ring)), "ring log")
                 # Clip come un Ring: il video dello squillo, dall'anteprima alla fine (o
                 # alla fine della chiamata se rispondiamo noi), fino a CLIP_MAX_S.
-                frame_grabber.record(os.path.join(R.SNAPSHOT_DIR, stem + ".mp4"), CLIP_MAX_S, self._clip_done)
+                frame_grabber.record(
+                    os.path.join(R.SNAPSHOT_DIR, stem + ".mp4"),
+                    CLIP_MAX_S,
+                    functools.partial(self._clip_done, gen=ring_gen),
+                )
                 if self._photo_task:
                     self._photo_task.cancel()
                 self._photo_task = asyncio.create_task(self._save_ring_photo(name))
@@ -1408,6 +1518,12 @@ class VimarIntercomHub(PlantMessages, RingMedia):
         if self._was_ringing and not self.is_ringing:
             self._ring_over()
 
+        if ws_payload is not None and self._ws_broadcast_fn:
+            try:
+                await self._ws_broadcast_fn(ws_payload)
+            except Exception:
+                _LOGGER.exception("WS broadcast error")
+
     def _answered_elsewhere(self, cid: str | None = None) -> None:
         """Another device answered the last ring (indoor monitor, Vimar app): the ring
         log says so instead of "missed". Two signals, either one is enough: the CANCEL
@@ -1418,6 +1534,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                 or self._ring_elsewhere or self._ring_opened):
             return
         self._ring_elsewhere = True
+        self._ring_elsewhere_at = time.monotonic()
         _LOGGER.info("Ring answered on another device")
         self._log_outcome("answered_elsewhere")
 
@@ -1510,6 +1627,7 @@ class VimarIntercomHub(PlantMessages, RingMedia):
                     self._ring_declined = False
                     self._ring_cid = sip.pending_incoming.get("cid")
                     self._ring_elsewhere = self._ring_taken = self._ring_opened = False
+                    self._ring_elsewhere_at = -1e9
                     # Foto e clip sono di questo squillo: quelli di prima non vanno in notifica
                     for k in ("last_photo", "last_photo_path", "last_photo_v", "last_clip", "last_clip_path"):
                         st[k] = None

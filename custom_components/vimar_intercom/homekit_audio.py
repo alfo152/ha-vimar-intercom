@@ -7,6 +7,7 @@ pyhap: it is tested on its own, with real ffmpeg and real SRTP packets.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import shutil
@@ -38,6 +39,29 @@ PCM_FRAME_MS = 20
 # and after this many failures in a row not again for the same view.
 TALK_RELAUNCH_S = 1.0
 TALK_MAX_FAILURES = 5
+# ffmpeg's RTP input exits after ~10 s without packets ("Operation timed out").
+# Sending a valid 20 ms Opus silence frame every 5 s while idle keeps the
+# decoder warm across pauses between Talk presses, avoiding a ~400 ms cold
+# restart burst that overflows the TX queue and clips the opening syllables.
+TALK_KEEPALIVE_S = 5.0
+_OPUS_SILENCE = b"\xf8\xff\xfe"  # RFC 6716 20 ms 48 kHz silence (decodes to 320 zero bytes)
+# Voice-answer gate for HomeKit Talk. Unlike /audio_ws, iOS only transmits
+# audio RTP once the user presses Talk, yet upstream reused VOICE_RMS=800 with
+# an instant reset on any single quiet 20 ms frame (200 ms unbroken). Natural
+# conversational words ("Pronto?", "Sì?") contain 20-60 ms stop-consonant dips
+# and often sit around RMS 450-800 on iPhone mic AGC, so 0 of 33 rings in the
+# field answered under the old rule. Here 400 stays well above room noise (200)
+# while tolerating consonant dips up to 60 ms; a real pause (>60 ms) still
+# resets the counter so short clicks or taps never trigger an answer.
+HOMEKIT_VOICE_RMS = 400
+HOMEKIT_VOICE_ANSWER_MS = 120
+HOMEKIT_VOICE_GAP_MS = 60
+# Wall-clock silence between decoded PCM frames beyond which _note_voice resets
+# its accumulator: iOS stops transmitting RTP completely when Talk is released
+# (so no quiet PCM frames arrive), and keepalives only inject 20 ms every 5 s.
+# 350 ms safely bridges 20 ms and 60 ms HomeHub bursts plus decoder jitter,
+# while resetting across separate Talk presses.
+HOMEKIT_VOICE_WALL_GAP_S = 0.35
 # ffmpeg binds the ports of an SDP input on every address unless told
 # otherwise (the RTCP port did, on ffmpeg 8.1). Our inputs only ever come
 # from this host.
@@ -47,7 +71,25 @@ LOOPBACK_INPUT = ("-localaddr", "127.0.0.1")
 # ─── RTP helpers ────────────────────────────────────────────────────
 
 
+# NTP epoch offset (1900 → 1970) and audio RTCP Sender Report cadence.
+# Mirrors DirectVideo (homekit_video.py): without audio SRs iOS / HomeHub has
+# no wall-clock NTP↔RTP mapping for the audio stream and cannot lip-sync it
+# against the video stream's SRs.
+_NTP_EPOCH = 2208988800
+SR_INTERVAL = 2.0
+
 _MASK32 = 0xFFFFFFFF
+
+
+def _rtp_payload_len(packet: bytes) -> int:
+    """Payload length of an RTP packet (skipping CSRC, extension and padding)."""
+    bounds = media.rtp_payload_bounds(packet)
+    return 0 if bounds is None else bounds[1] - bounds[0]
+
+
+def _signed16(value: int) -> int:
+    value &= 0xFFFF
+    return value - 0x10000 if value & 0x8000 else value
 
 
 def _signed32(value: int) -> int:
@@ -67,6 +109,10 @@ class TimestampScaler:
         self._num, self._den = num, den
         self._base_in: int | None = None
         self._base_out = 0
+
+    def reanchor(self, in_ts: int, out_ts: int) -> None:
+        """Reset the input→output clock mapping (e.g. after talk keepalives)."""
+        self._base_in, self._base_out = in_ts & _MASK32, out_ts & _MASK32
 
     def __call__(self, packet: bytes) -> bytearray:
         out = bytearray(packet)
@@ -89,8 +135,14 @@ def set_payload_type(packet: bytearray, pt: int) -> bytearray:
 
 
 def is_rtcp(packet: bytes) -> bool:
-    """RTCP multiplexed on the same port as RTP (RFC 5761)."""
-    return len(packet) >= 2 and 200 <= packet[1] <= 206
+    """RTCP multiplexed on the same port as RTP (RFC 5761 §4: PT 64..95 -> 192..223).
+
+    Covers SR (200), RR (201), SDES (202), BYE (203), APP (204), RTPFB (205),
+    PSFB (206), and RFC 3611 XR (207, sent by iOS/HomeKit), while never
+    overlapping dynamic RTP payload types 96..127 (96..127 or 224..255 with M=1)
+    or PCMU (0 / 128).
+    """
+    return len(packet) >= 2 and 192 <= packet[1] <= 223
 
 
 # Ports handed out for an ffmpeg that may not have bound them yet. None is
@@ -145,6 +197,7 @@ def write_sdp(prefix: str, text: str) -> str:
     return path
 
 
+@functools.lru_cache(maxsize=1)
 def ffmpeg_binary() -> str:
     return shutil.which("ffmpeg") or "ffmpeg"
 
@@ -191,6 +244,8 @@ class AudioBridge:
         self.on_first_audio = None
         self._voice_fired = False
         self._loud_ms = 0
+        self._quiet_ms = 0
+        self._last_voice_at: float | None = None
         self._phone_addr = phone_addr
         self._rate = rate_hz
         self._on_pcm = on_pcm
@@ -212,14 +267,28 @@ class AudioBridge:
         self._talk_pending: deque[bytes] = deque(maxlen=100)
         self._talk_next_launch = 0.0
         self._talk_failures = 0
+        # Decoder-facing RTP tracking for silence keepalives and SSRC/pause continuity.
+        self._talk_ssrc: int | None = None
+        self._last_phone_ssrc: int | None = None
+        self._talk_next_seq: int | None = None
+        self._talk_seq_offset = 0
+        self._talk_last_ts: int | None = None
+        self._talk_last_at = 0.0
+        self._talk_keepalive_sent = False
         self._stopping = False
         self._tasks: set[asyncio.Task] = set()
         # Timestamps: to the phone at the negotiated rate, to the decoder at 48 kHz.
         self._to_phone_clock = TimestampScaler(rate_hz, OPUS_RTP_CLOCK)
         self._to_decoder_clock = TimestampScaler(OPUS_RTP_CLOCK, rate_hz)
+        # State for periodic audio RTCP Sender Reports (RFC 3550 §6.4.1).
+        self._last_rtp_ts: int | None = None
+        self._last_rtp_wall = 0.0
+        self._tx_octets = 0
+        self._sr_sent = False
+        self._sr_task: asyncio.Task | None = None
         self.encoder_port = 0
         self.stats = {"to_phone": 0, "from_phone": 0, "auth_fail": 0, "replayed": 0,
-                      "pcm_frames": 0}
+                      "pcm_frames": 0, "sr_sent": 0}
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -238,13 +307,24 @@ class AudioBridge:
     def _track(self, coro) -> asyncio.Task:
         task = asyncio.get_running_loop().create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+
+        def _done(t: asyncio.Task) -> None:
+            self._tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    _LOGGER.error("HomeKit audio background task failed", exc_info=exc)
+
+        task.add_done_callback(_done)
         return task
 
     def _deliver_voice(self, packet: bytes) -> None:
         """Send the voice to the decoder, (re)starting it if it is not running."""
         if self._talk_ready and self._talk_tr:
-            self._talk_tr.sendto(packet, ("127.0.0.1", self._talk_port))
+            try:
+                self._talk_tr.sendto(packet, ("127.0.0.1", self._talk_port))
+            except OSError as err:
+                _LOGGER.debug("HomeKit: failed to send talk packet to decoder: %s", err)
             return
         # Meanwhile we hold it back, so the first syllable is not lost.
         self._talk_pending.append(packet)
@@ -331,24 +411,120 @@ class AudioBridge:
                 return False
             await asyncio.sleep(0.02)
             waited += 0.02
-        if proc.returncode is not None or self._stopping:
+        if proc.returncode is not None or self._stopping or not port_bound(self._talk_port):
+            if self._talk_proc is proc:
+                self._talk_proc = None
+            await stop_ffmpeg(proc)
             return False
         self._talk_ready = True
         while self._talk_pending and self._talk_tr:
-            self._talk_tr.sendto(self._talk_pending.popleft(),
-                                 ("127.0.0.1", self._talk_port))
+            try:
+                self._talk_tr.sendto(self._talk_pending.popleft(),
+                                     ("127.0.0.1", self._talk_port))
+            except OSError as err:
+                _LOGGER.debug("HomeKit: failed to flush talk packet to decoder: %s", err)
+                break
         self._track(self._watch_talk_decoder(proc))
+        self._track(self._keep_talk_alive(proc))
         return True
 
     async def _watch_talk_decoder(self, proc) -> None:
-        """When it exits (long silence), it restarts at the next "Talk"."""
+        """When it exits (unexpected error or timeout), it restarts at the next "Talk"."""
         await proc.wait()
         if self._talk_proc is proc:
             self._talk_ready = False
             self._talk_proc = None
+            self._talk_ssrc = self._last_phone_ssrc = None
+            self._talk_next_seq = self._talk_last_ts = None
+            self._talk_seq_offset = 0
+            self._talk_keepalive_sent = False
             if not self._stopping:
                 _LOGGER.debug("HomeKit: voice decoder stopped "
                               "(no voice for a while), it restarts on the next one")
+
+    def _send_talk_keepalive(self) -> bool:
+        """Send one 20 ms Opus silence packet to keep ffmpeg's RTP input from
+        timing out after 10 s of silence between Talk presses."""
+        if (not self._talk_ready or self._talk_tr is None
+                or self._talk_ssrc is None or self._talk_next_seq is None
+                or self._talk_last_ts is None):
+            return False
+        now = time.monotonic()
+        elapsed = min(300.0, max(0.02, now - self._talk_last_at))
+        ts = (self._talk_last_ts + max(960, int(elapsed * OPUS_RTP_CLOCK))) & _MASK32
+        seq = self._talk_next_seq
+        pkt = struct.pack("!BBHII", 0x80, TALK_PT, seq, ts, self._talk_ssrc) + _OPUS_SILENCE
+        try:
+            self._talk_tr.sendto(pkt, ("127.0.0.1", self._talk_port))
+        except OSError as err:
+            _LOGGER.debug("HomeKit: talk keepalive send failed: %s", err)
+            return False
+        self._talk_next_seq = (seq + 1) & 0xFFFF
+        self._talk_last_ts = ts
+        self._talk_last_at = now
+        self._talk_keepalive_sent = True
+        return True
+
+    async def _keep_talk_alive(self, proc) -> None:
+        """Send silence keepalives at most TALK_KEEPALIVE_S after the last packet.
+
+        Sleeps only the remaining time (``TALK_KEEPALIVE_S - elapsed``) instead
+        of a blind fixed interval so a voice burst ending right after a wakeup
+        can never stretch the silent gap to ~2 * TALK_KEEPALIVE_S (10 s) and
+        trigger ffmpeg's RTP read timeout.
+        """
+        try:
+            while self._talk_proc is proc and self._talk_ready and not self._stopping:
+                elapsed = time.monotonic() - self._talk_last_at
+                wait = TALK_KEEPALIVE_S - elapsed
+                if wait > 0:
+                    await asyncio.sleep(min(wait, TALK_KEEPALIVE_S))
+                    continue
+                if self._talk_proc is not proc or not self._talk_ready or self._stopping:
+                    break
+                self._send_talk_keepalive()
+                await asyncio.sleep(TALK_KEEPALIVE_S)
+        except asyncio.CancelledError:
+            pass
+
+    def _prepare_talk_packet(self, plain: bytes) -> bytes:
+        """Rewrite phone RTP into a continuous 48 kHz TALK_PT stream for our
+        decoder, re-anchoring sequence/timestamp after keepalives or SSRC swaps.
+
+        When the phone changes SSRC (e.g. a new Talk press or iOS audio route
+        change), its new RTP stream starts at a random 32-bit timestamp
+        (RFC 3550 §5.1) — either behind or up to +12.4 hours ahead of the prior
+        stream. Re-anchoring BEFORE TimestampScaler runs keeps the decoder on
+        one continuous wall-clock-paced timeline in both directions.
+        """
+        phone_seq, phone_ts, ssrc = struct.unpack_from("!HII", plain, 2)
+        now = time.monotonic()
+        ssrc_changed = self._last_phone_ssrc is not None and ssrc != self._last_phone_ssrc
+        if self._talk_ssrc is None:
+            self._talk_ssrc = ssrc
+        if ssrc_changed and self._talk_last_ts is not None:
+            elapsed = min(300.0, max(0.02, now - self._talk_last_at))
+            anchor_ts = (self._talk_last_ts + max(960, int(elapsed * OPUS_RTP_CLOCK))) & _MASK32
+            self._to_decoder_clock.reanchor(phone_ts, anchor_ts)
+        packet = set_payload_type(self._to_decoder_clock(plain), TALK_PT)
+        dec_ts = struct.unpack_from("!I", packet, 4)[0]
+        if self._talk_keepalive_sent or ssrc_changed:
+            if self._talk_next_seq is not None:
+                self._talk_seq_offset = (self._talk_next_seq - phone_seq) & 0xFFFF
+            if (not ssrc_changed and self._talk_last_ts is not None
+                    and _signed32(dec_ts - self._talk_last_ts) <= 0):
+                dec_ts = (self._talk_last_ts + 960) & _MASK32
+                self._to_decoder_clock.reanchor(phone_ts, dec_ts)
+            self._talk_keepalive_sent = False
+        self._last_phone_ssrc = ssrc
+        dec_seq = (phone_seq + self._talk_seq_offset) & 0xFFFF
+        struct.pack_into("!HII", packet, 2, dec_seq, dec_ts, self._talk_ssrc)
+        if self._talk_next_seq is None or _signed16(dec_seq - self._talk_next_seq) >= 0:
+            self._talk_next_seq = (dec_seq + 1) & 0xFFFF
+        if self._talk_last_ts is None or _signed32(dec_ts - self._talk_last_ts) > 0:
+            self._talk_last_ts = dec_ts
+        self._talk_last_at = now
+        return bytes(packet)
 
     def _from_encoder(self, data: bytes, addr) -> None:
         """Street → phone: from the encoding ffmpeg to the phone, encrypted."""
@@ -362,13 +538,57 @@ class AudioBridge:
         if self._ssrc is None:
             self._ssrc = struct.unpack_from("!I", data, 8)[0]
         packet = self._to_phone_clock(data)
-        self._phone_tr.sendto(self._tx.protect(bytes(packet)), self._phone_addr)
+        try:
+            self._phone_tr.sendto(self._tx.protect(bytes(packet)), self._phone_addr)
+        except OSError as err:
+            _LOGGER.debug("HomeKit: audio RTP send failed: %s", err)
+            return
+        self._last_rtp_ts = struct.unpack_from("!I", packet, 4)[0]
+        self._last_rtp_wall = time.time()
+        self._tx_octets += _rtp_payload_len(packet)
         if not self.stats["to_phone"] and self.on_first_audio:
             try:
                 self.on_first_audio()
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("HomeKit: first-audio callback failed")
         self.stats["to_phone"] += 1
+        if self._sr_task is None:
+            # First audio SR goes out immediately after the first RTP packet,
+            # then every SR_INTERVAL so iOS can lip-sync audio with DirectVideo.
+            # Track the periodic loop independently of _sr_sent so a transient
+            # OSError on the initial SR never spawns duplicate _sr_loop tasks.
+            self._send_sr()
+            self._sr_task = self._track(self._sr_loop())
+
+    def _sender_report(self) -> bytes:
+        """RTCP SR (RFC 3550 §6.4.1) on the phone's negotiated audio clock."""
+        now = time.time()
+        rtp_now = (self._last_rtp_ts + int((now - self._last_rtp_wall) * self._rate)) & _MASK32
+        frac = int((now % 1) * (1 << 32)) & _MASK32
+        return struct.pack(
+            "!BBHIIIIII", 0x80, 200, 6, self._ssrc,
+            (int(now) + _NTP_EPOCH) & _MASK32, frac, rtp_now,
+            self.stats["to_phone"] & _MASK32, self._tx_octets & _MASK32,
+        )
+
+    def _send_sr(self) -> None:
+        if self._phone_tr is not None and self._ssrc is not None and self._last_rtp_ts is not None:
+            try:
+                self._phone_tr.sendto(
+                    self._tx_rtcp.protect(self._sender_report()), self._phone_addr)
+            except OSError as err:
+                _LOGGER.debug("HomeKit: audio RTCP SR send failed: %s", err)
+                return
+            self._sr_sent = True
+            self.stats["sr_sent"] += 1
+
+    async def _sr_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(SR_INTERVAL)
+                self._send_sr()
+        except asyncio.CancelledError:
+            pass
 
     def _from_phone(self, data: bytes, addr) -> None:
         """Phone → street: the answering person's voice."""
@@ -388,23 +608,34 @@ class AudioBridge:
         if self.stats["from_phone"] == 0:
             _LOGGER.info("HomeKit: audio arriving from the phone (%dB)", len(data))
         self.stats["from_phone"] += 1
-        packet = set_payload_type(self._to_decoder_clock(plain), TALK_PT)
-        self._deliver_voice(bytes(packet))
+        self._deliver_voice(self._prepare_talk_packet(plain))
 
     def _note_voice(self, frame: bytes) -> None:
-        """First voice = someone is talking, not just packets from the phone.
+        """First voice = someone is talking, not silence or a stray click.
 
-        The first authenticated packet was the trigger before; if iOS sends
-        audio with the microphone closed, opening the view would answer the
-        ring. Same rule as the voice answer on /audio_ws: VOICE_ANSWER_MS of
-        decoded audio above VOICE_RMS."""
+        Uses HomeKit-specific thresholds (HOMEKIT_VOICE_RMS, HOMEKIT_VOICE_ANSWER_MS)
+        and bridges brief inter-syllable consonant closures up to
+        HOMEKIT_VOICE_GAP_MS instead of resetting on a single quiet 20 ms frame.
+        A pause longer than HOMEKIT_VOICE_GAP_MS resets the accumulator so a
+        stray mic click or tap never answers the ring."""
         if self._voice_fired or not self._on_first_voice:
             return
-        if media.rms(frame) >= media.VOICE_RMS:
-            self._loud_ms += PCM_FRAME_MS
-        else:
+        now = time.monotonic()
+        last = getattr(self, "_last_voice_at", None)
+        if last is not None and now - last > HOMEKIT_VOICE_WALL_GAP_S:
+            # Separate Talk presses (no RTP sent while Talk is off) must not
+            # stitch two brief noise blips seconds apart into 120 ms of speech.
             self._loud_ms = 0
-        if self._loud_ms >= media.VOICE_ANSWER_MS:
+            self._quiet_ms = 0
+        self._last_voice_at = now
+        if media.rms(frame) >= HOMEKIT_VOICE_RMS:
+            self._loud_ms += PCM_FRAME_MS
+            self._quiet_ms = 0
+        else:
+            self._quiet_ms = getattr(self, "_quiet_ms", 0) + PCM_FRAME_MS
+            if self._quiet_ms > HOMEKIT_VOICE_GAP_MS:
+                self._loud_ms = 0
+        if self._loud_ms >= HOMEKIT_VOICE_ANSWER_MS:
             self._voice_fired = True
             _LOGGER.info("HomeKit: voice from the phone (%d ms above the threshold)",
                          self._loud_ms)
@@ -439,7 +670,10 @@ class AudioBridge:
         """RTCP BYE on the audio: "this stream has ended"."""
         if self._phone_tr is not None and self._ssrc is not None:
             bye = struct.pack("!BBHI", 0x81, 203, 1, self._ssrc)
-            self._phone_tr.sendto(self._tx_rtcp.protect(bye), self._phone_addr)
+            try:
+                self._phone_tr.sendto(self._tx_rtcp.protect(bye), self._phone_addr)
+            except OSError:
+                pass
 
     async def stop(self) -> None:
         self._stopping = True

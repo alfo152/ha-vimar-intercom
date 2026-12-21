@@ -127,6 +127,14 @@ def test_manual_credentials_store_the_ha1_and_ask_for_the_network(cf):
     import hashlib
     assert flow._credentials["sip_ha1"] == hashlib.md5(b"60999:plant.example.test:pw").hexdigest()
     assert flow._credentials["cloud_proxy"] == "relay.example.test"
+    assert flow._credentials["cloud_domain"] == "plant.example.test"
+
+    # A raw IP sip_domain is local-only and must NOT be stored as cloud_domain.
+    flow_ip = _setup_flow(cf)
+    asyncio.run(flow_ip.async_step_manual({
+        "sip_user": "60999", "sip_password": "pw", "sip_domain": "192.0.2.20",
+        "cloud_proxy": "relay.example.test"}))
+    assert flow_ip._credentials["cloud_domain"] == ""
 
 
 def test_the_manual_form_prefills_a_discovered_cloud_domain_not_an_ip(cf):

@@ -278,3 +278,19 @@ def test_an_untrusted_certificate_is_refused(cf, monkeypatch, tls_cert):
 def test_no_proxy_address_at_all_fails_cleanly(cf, monkeypatch, tls_cert):
     ok, msg = register_cloud(cf, monkeypatch, tls_cert, [])
     assert (ok, msg) == (False, "Cloud registration failed (no proxy reachable)")
+
+
+def test_407_challenge_uses_proxy_authorization_on_udp_and_cloud(cf, monkeypatch, tls_cert):
+    """Per RFC 3261 §22.3, 407 Proxy Authentication Required must be answered
+    with Proxy-Authorization, not Authorization (both UDP and cloud TLS)."""
+    c407 = ('SIP/2.0 407 Proxy Authentication Required\r\n'
+            'Proxy-Authenticate: Digest realm="r", nonce="n", qop="auth"\r\n\r\n')
+    port_udp, seen_udp = udp_intercom([[c407], ["SIP/2.0 200 OK\r\n\r\n"]])
+    ok_udp, _ = register_udp(cf, monkeypatch, port_udp)
+    assert ok_udp and "Proxy-Authorization: Digest " in seen_udp[1]
+    assert "\r\nAuthorization: " not in seen_udp[1]
+
+    port_tls, seen_tls = tls_relay(tls_cert, [c407.encode(), b"SIP/2.0 200 OK\r\n\r\n"])
+    ok_tls, _ = register_cloud(cf, monkeypatch, tls_cert, [("127.0.0.1", port_tls)])
+    assert ok_tls and "Proxy-Authorization: Digest " in seen_tls[1]
+    assert "\r\nAuthorization: " not in seen_tls[1]

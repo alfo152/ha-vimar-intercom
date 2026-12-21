@@ -422,6 +422,42 @@ def test_audio_and_json_go_to_every_client_and_dead_ones_are_dropped(init, tmp_p
     assert good.sent[-1] == '{"type": "ring"}' and clients == {good}
 
 
+def test_a_stalled_ws_client_times_out_without_blocking_other_clients(init, monkeypatch, tmp_path):
+    """A half-open mobile WS client whose send_str hangs must time out, be
+    dropped concurrently, and have its socket closed so the card gets `onclose`
+    and reconnects instead of sitting connected without audio or events."""
+    monkeypatch.setattr(init, "WS_CONTROL_SEND_TIMEOUT", 0.05)
+    hass = _hass(tmp_path)
+    hub = _setup(init, hass, _entry())
+    clients = hass.data[init.DOMAIN]["e1"]["audio_ws_clients"]
+
+    class _StuckStr:
+        def __init__(self):
+            self.closed = False
+
+        async def send_str(self, s):
+            await asyncio.Event().wait()
+
+        async def close(self):
+            self.closed = True
+
+    class _BadClose:
+        closed = False
+
+        async def send_str(self, s):
+            raise ConnectionResetError
+
+        async def close(self):
+            raise RuntimeError("already broken")
+
+    stuck, bad_close, good = _StuckStr(), _BadClose(), _Client()
+    clients.update({stuck, bad_close, good})
+    asyncio.run(asyncio.wait_for(hub.broadcast({"type": "ring"}), timeout=0.5))
+    assert good.sent == ['{"type": "ring"}']
+    assert clients == {good}
+    assert stuck.closed is True
+
+
 def test_one_slow_client_does_not_hold_the_others(init, tmp_path):
     """#53, then #54's review: a client that never finishes sending must not delay
     the next packet of anyone. ws_send_bytes only enqueues, so it returns at once and

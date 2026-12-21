@@ -220,6 +220,21 @@ def test_a_failing_ws_broadcast_is_logged_not_raised(plain_hub, caplog):
     assert plain_hub.stats["last_register_time"] is not None
 
 
+def test_ring_callbacks_fire_before_ws_broadcast_awaits(plain_hub, monkeypatch):
+    """HomeKit and entity ring callbacks must run immediately when a ring arrives,
+    never queued behind an awaited network WebSocket broadcast."""
+    order = []
+    plain_hub.register_ring_callback(lambda: order.append("ring_cb"))
+
+    async def slow_ws(payload):
+        order.append(("ws", payload["type"]))
+
+    monkeypatch.setattr(sip, "ringing", lambda *a: True)
+    plain_hub.set_ws_broadcast(slow_ws)
+    asyncio.run(plain_hub._handle_broadcast("ring", "Chiamata da: 55001"))
+    assert order == ["ring_cb", ("ws", "ring")]
+
+
 def test_the_state_broadcast_says_whether_it_rings(plain_hub, monkeypatch):
     # The same fields as the /audio_ws replies (views._state).
     sent = []

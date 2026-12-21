@@ -106,8 +106,14 @@ Saving the options reloads the integration for a few seconds. The pairing surviv
 ## How audio and video travel
 
 Street to phone. `media_handler` hands every decrypted audio packet of the call to the view's tap
-(`homekit_media.AudioTap`), which forwards it to a local port described by a small SDP file. The
-view's ffmpeg reads that, encodes Opus and sends it in the clear to `AudioBridge`, which encrypts it (SRTP) and sends it from the socket announced to the phone.
+(`homekit_media.AudioTap`), which preserves the panel's relative RTP sequence spacing and forwards it
+to a local port described by a small SDP file. Preserving sequence spacing is essential over the cloud
+relay, where roughly a third of audio packets arrive out of order: ffmpeg's `-max_delay 60000`
+jitter buffer reorders them cleanly before `libopus` instead of seeing backwards timestamps. The
+view's ffmpeg reads that without redundant probing (`-analyzeduration 0 -probesize 32`), encodes Opus
+and sends it in the clear to `AudioBridge`, which encrypts it (SRTP), sends periodic audio RTCP
+Sender Reports on the phone's negotiated clock for A/V lip-sync, and transmits from the socket
+announced to the phone.
 Anything from the phone passes a replay filter first (the last 128 packet indices, as libsrtp
 keeps), so a captured packet sent again is not played to the street twice.
 When the panel sends no audio for 0.2 s, the tap sends silence instead. During the ring preview the
@@ -121,21 +127,29 @@ the bridge rescales the timestamps.
 Phone to street. The phone's voice arrives on the same socket (symmetric RTP). The bridge decrypts it
 with the key the phone provided, restamps it at 48 kHz and hands it to a second ffmpeg that decodes it
 to 8 kHz PCM. The PCM goes to the panel through `media.send_audio`, the same path as the intercom
-card's microphone, paced at one 20 ms frame per tick. This second
-ffmpeg starts with the first voice packet: an ffmpeg reading RTP exits after ten seconds without
-input, and someone who opened the view and waited before pressing Talk was never heard. If it exits
-during a long silence, it restarts on the next voice packet, and the packets that arrive while it
-starts are kept. If it fails to start it is tried at most once a second, and after five failures in a
-row not again for that view.
+card's microphone, paced at one 20 ms frame per tick, with the TX queue cap scaled for the negotiated
+packet time (80 ms for 20 ms LAN views, 140 ms for 60 ms Home Hub remote views so 60 ms bursts do not
+clip opening syllables). This second ffmpeg starts with the first voice packet and stays warm across
+long pauses between Talk presses via a 20 ms Opus silence keepalive every 5 s (ffmpeg's RTP input
+otherwise exits after 10 s of silence). If it ever exits unexpectedly, it restarts on the next voice
+packet and holds arriving packets while starting (at most once a second, giving up after five
+consecutive failures for that view).
 
 Every ffmpeg input is a local SDP file with a random name (mode 0600), read with
 `-localaddr 127.0.0.1`: without it ffmpeg 8.1 binds the RTCP port of an SDP input on every address.
 
-Video, re-encoded (the default). ffmpeg decodes the panel's video, concealing lost packets, and
-re-encodes it with a keyframe every second. One encoder per call, shared by all views, started at the
-ring when early media is available. `media_handler`'s video protocol is one per hub and serves every
-call, so the end of a call (or a new ring) is what retires the encoder: the next visitor never gets
-the previous one's picture, and no encoder starts once the call has no video.
+Video, re-encoded (the default). ffmpeg decodes the panel's video (`-max_delay 40000`, concealing lost
+packets; inbound panel RTP is normalized to PT 96 with continuous SSRC/sequence across relay switches)
+and re-encodes it with a keyframe every second, honouring the tightest resolution, frame-rate (a VFR
+`select` filter with `-fps_mode passthrough`, so slow streams are never duplicated) and bitrate
+(`-b:v`/`-maxrate`/`-bufsize`) negotiated across active views without overrunning on 25 fps 720x576
+incoming rings. Mid-stream HomeKit `reconfigure_stream` calls and RTCP `TMMBR` bandwidth requests
+replace the shared encoder seamlessly (waiting for the replacement's first keyframe and replaying its
+SPS+PPS+IDR so live views switch with zero blackout, rate-limited against bursts). One encoder per
+call, shared by all views, started at the ring when early media is available. `media_handler`'s video
+protocol is one per hub and serves every call, so the end of a call (or a new ring) is what retires
+the encoder: the next visitor never gets the previous one's picture, and no encoder starts once the
+call has no video.
 
 Video, direct. No ffmpeg: the panel's H.264 packets go to the phone as they are, restamped for it
 (negotiated SSRC and payload type, continuous sequence numbers) and encrypted. They come from a tap on

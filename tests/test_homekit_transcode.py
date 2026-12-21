@@ -292,9 +292,9 @@ def test_an_ffmpeg_that_never_listens_is_not_started(monkeypatch):
 
     proc = Silent()
     started, _sdp, _ = _start(monkeypatch, None, None, bound=lambda _port: False, proc=proc)
-    # It waited BIND_TIMEOUT, still running but deaf: started anyway, the
-    # group goes out and the first keyframe may be lost, but the view goes on.
-    assert started is True
+    # Waited BIND_TIMEOUT and still never bound the input UDP port: stop the
+    # deaf ffmpeg and report failure so HomeKit can fall back to DirectVideo.
+    assert started is False
 
 
 def _pictures(stream: bytes, chunk: int = 5000):
@@ -385,3 +385,394 @@ def test_a_packet_the_socket_refuses_is_not_counted_and_the_frame_memory_is_capp
 
 def test_nal_types_of_a_packet_with_no_payload():
     assert tc._nal_types(rtp(b"")) == []
+
+
+def test_transcoder_honors_negotiated_bitrate_scale_fps_and_40ms_max_delay(monkeypatch):
+    """Verify Transcoder passes negotiated scale, VFR select + -fps_mode passthrough,
+    VBV bitrate, 40 ms -max_delay, and omits hard-coded :fps=15 from -x264-params
+    (preventing both 25 fps ring bitrate overrun and slow-stream frame duplication)."""
+    import asyncio
+
+    seen = {}
+
+    async def spawn(*args, **_kw):
+        seen["args"] = args
+        return FakeSdpFfmpeg()
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _port: True)
+
+    async def scenario():
+        t = tc.Transcoder(None, None, max_bitrate=132, max_width=481, max_height=361, max_fps=20)
+        assert (t.max_bitrate, t.max_width, t.max_height, t.max_fps) == (132, 480, 360, 20)
+        assert await t.start(lambda: ([], []))
+        await t.stop()
+
+    asyncio.run(scenario())
+    args = seen["args"]
+    assert args[args.index("-max_delay") + 1] == "40000"
+    assert args[args.index("-fps_mode") + 1] == "passthrough"
+    assert "-fpsmax" not in args
+    assert args[args.index("-b:v") + 1] == "132k"
+    assert args[args.index("-maxrate") + 1] == "132k"
+    assert args[args.index("-bufsize") + 1] == "132k"
+    assert args[args.index("-g") + 1] == "40"
+    x264 = args[args.index("-x264-params") + 1]
+    assert x264 == "repeat-headers=1:slices=1" and "fps=" not in x264
+    vf = args[args.index("-vf") + 1]
+    assert "select='isnan(prev_selected_t)+lt(t,prev_selected_t)+gte(t-prev_selected_t,0.95/20)'" in vf
+    assert "min(iw,480)" in vf and "min(ih,360)" in vf and "force_divisible_by=2" in vf
+
+
+def test_transcoder_normalizes_pt_and_ssrc_and_shifts_prefix_seq():
+    """Panels like 40507 send PT=97, synthesized STAP-A prefixes copy gop[0]'s
+    seq, and B2BUA relays switch SSRC mid-call: Transcoder must normalize to
+    PT=96, place prefix right before gop[0], and keep SSRC/seq/ts continuous."""
+    sent: list[bytes] = []
+    t = tc.Transcoder(None, None)
+    t._feed.close()
+    t._feed = type("F", (), {"sendto": lambda _self, p, _addr: sent.append(p)})()
+    idr_start = bytes([0x80, 97]) + struct.pack("!HII", 100, 9000, 0x1111) + b"\x7c\x85" + b"\xaa" * 10
+    idr_end = bytes([0x80, 0x80 | 97]) + struct.pack("!HII", 101, 9000, 0x1111) + b"\x7c\x45" + b"\xbb" * 10
+    # Prefix copies gop[0]'s seq (100) just like homekit_media._stap_a does.
+    prefix = bytes([0x80, 97]) + struct.pack("!HII", 100, 9000, 0x1111) + b"\x78\x00\x02\x67\x42"
+    t._backlog_fn = lambda: ([prefix], [idr_start, idr_end])
+    t.begin()
+    # Mid-call SSRC switch on PT=98
+    after_switch = bytes([0x80, 0x80 | 98]) + struct.pack("!HII", 5, 100, 0x2222) + b"\x41\x00"
+    t.feed(after_switch)
+
+    assert len(sent) == 4
+    assert all((p[1] & 0x7F) == 96 for p in sent), "all packets rewritten to SDP PT 96"
+    assert [struct.unpack_from("!H", p, 2)[0] for p in sent] == [99, 100, 101, 102]
+    assert len({struct.unpack_from("!I", p, 8)[0] for p in sent}) == 1, "single SSRC to ffmpeg"
+    assert struct.unpack_from("!I", sent[-1], 4)[0] == 12000, "timestamp advances cleanly on SSRC swap"
+
+
+def test_transcoder_start_stops_proc_on_bind_timeout_and_cleans_sdp_on_cancel(monkeypatch):
+    """If ffmpeg never binds its UDP port, start() stops it and returns False;
+    if cancelled while write_sdp runs, the temp SDP file is still unlinked."""
+    import asyncio
+    import os
+    import threading
+
+    class HungProc(FakeSdpFfmpeg):
+        def __init__(self):
+            super().__init__()
+            self.stopped = False
+
+        def terminate(self):
+            self.stopped = True
+            super().terminate()
+
+    proc = HungProc()
+
+    async def spawn(*_a, **_kw):
+        return proc
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _port: False)
+    monkeypatch.setattr(tc, "BIND_TIMEOUT", 0.04)
+
+    async def bind_timeout_case():
+        t = tc.Transcoder(None, None)
+        ok = await t.start(lambda: ([], []))
+        await t.stop()
+        return ok
+
+    assert asyncio.run(bind_timeout_case()) is False
+    assert proc.stopped
+
+    # Cancel during write_sdp: file must be unlinked once executor finishes.
+    release = threading.Event()
+    written = []
+    real_write = tc.write_sdp
+
+    def slow_write(prefix, text):
+        release.wait(2)
+        path = real_write(prefix, text)
+        written.append(path)
+        return path
+
+    monkeypatch.setattr(tc, "write_sdp", slow_write)
+
+    async def cancel_case():
+        t = tc.Transcoder(None, None)
+        task = asyncio.create_task(t.start(lambda: ([], [])))
+        await asyncio.sleep(0.03)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        release.set()
+        for _ in range(100):
+            if written and not os.path.exists(written[0]):
+                break
+            await asyncio.sleep(0.01)
+        await t.stop()
+
+    asyncio.run(cancel_case())
+    assert written and not os.path.exists(written[0])
+
+
+def test_frame_delay_adapts_to_25fps_ring_timestamps(monkeypatch):
+    """On 25 fps rings (3600 ticks/frame), tolerance shrinks to ~1800 ticks
+    instead of 3000 ticks (which nearly spanned an adjacent frame)."""
+    import struct as st
+
+    def pkt(ts, marker=False):
+        return st.pack("!BBHII", 0x80, (0x80 if marker else 0) | 96, 1, ts, 0x1234) + b"\x41\x00"
+
+    clock = {"t": 0.0}
+    monkeypatch.setattr(tc.time, "monotonic", lambda: clock["t"])
+    t = tc.Transcoder(None, None)
+    t._feed.close()
+    t._feed = type("F", (), {"sendto": lambda *_a: None})()
+    for i in range(4):
+        clock["t"] = i * 0.04
+        t._send(pkt(10000 + i * 3600))
+    clock["t"] = 0.04 + 0.08
+    # Output frame at rel=3600 matches frame 1 (80 ms delay); rel=13100 is 2300
+    # ticks past the last input frame (10800) — outside the 1800-tick 25 fps
+    # half-frame window (would have falsely matched under the old 3000-tick cap).
+    t._from_encoder(pkt(100, marker=True), ("127.0.0.1", 1))
+    t._from_encoder(pkt(100 + 3600, marker=True), ("127.0.0.1", 1))
+    assert t._fed_at(10800 + 2300) is None
+    assert round(t.frame_delays[-1] * 1000) == 80
+
+
+def test_transcoder_unexpected_exit_invokes_on_exit(monkeypatch):
+    """If the shared transcoder exits mid-call while active, on_exit fires so
+    VimarDoorbell can fall attached views back to direct video."""
+    import asyncio
+
+    proc = FakeSdpFfmpeg()
+
+    async def spawn(*_a, **_kw):
+        return proc
+
+    monkeypatch.setattr(tc.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(tc, "port_bound", lambda _port: True)
+    exited = []
+
+    async def scenario():
+        t = tc.Transcoder(None, None)
+        t.on_exit = exited.append
+        assert await t.start(lambda: ([], []))
+        proc.terminate()
+        await asyncio.sleep(0.05)
+        await t.stop()
+        return t
+
+    t = asyncio.run(scenario())
+    assert exited == [t]
+
+
+def test_budget_video_target_prevents_bitrate_starvation():
+    """HomeKit negotiated resolution/fps ceilings are clamped to match the
+    available bitrate so 720x576@25fps rings never starve at 132 kbit/s."""
+    # Severely constrained cellular (<=100k): 320x240 @ 12 fps
+    assert tc.budget_video_target({
+        "max_bitrate": 80, "max_width": 640, "max_height": 480, "max_fps": 30,
+    }) == {"max_bitrate": 80, "max_width": 320, "max_height": 240, "max_fps": 12}
+    # Home Hub cellular (132k): 480x360 @ 15 fps even when Hub asks for 720p@30
+    assert tc.budget_video_target({
+        "max_bitrate": 132, "max_width": 1280, "max_height": 720, "max_fps": 30,
+    }) == {"max_bitrate": 132, "max_width": 480, "max_height": 360, "max_fps": 15}
+    # Never exceeds a tighter HomeKit ceiling (e.g. 320x240@10 negotiated at 132k)
+    assert tc.budget_video_target({
+        "max_bitrate": 132, "max_width": 320, "max_height": 240, "max_fps": 10,
+    }) == {"max_bitrate": 132, "max_width": 320, "max_height": 240, "max_fps": 10}
+    # HomeKit LAN (299k): 640x480 @ 15 fps (matches 300k ring prewarm)
+    assert tc.budget_video_target({
+        "max_bitrate": 299, "max_width": 1280, "max_height": 720, "max_fps": 30,
+    }) == {"max_bitrate": 299, "max_width": 640, "max_height": 480, "max_fps": 15}
+    # High-bitrate LAN (>350k): keeps full negotiated dimensions, caps fps at 25
+    assert tc.budget_video_target({
+        "max_bitrate": 500, "max_width": 1280, "max_height": 720, "max_fps": 30,
+    }) == {"max_bitrate": 500, "max_width": 1280, "max_height": 720, "max_fps": 25}
+
+
+def test_begin_compresses_mid_gop_backlog_and_keeps_live_timestamps_continuous():
+    """Joining mid-GOP on a 25 fps ring (e.g. 15 frames / 600 ms backlog) must
+    compress intermediate frames to 1-tick spacing so ffmpeg decodes all
+    references while `select` skips encoding them, and adjust AvRtp.ts_off so
+    subsequent live packets continue smoothly from the live edge."""
+    import struct as st
+
+    sent: list[bytes] = []
+
+    class CaptureFeed:
+        def sendto(self, data, _addr):
+            sent.append(data)
+
+        def close(self):
+            pass
+
+    def mk(seq, ts, ssrc=0x1111, payload=b"\x41\x00"):
+        return st.pack("!BBHII", 0x80, 96, seq, ts, ssrc) + payload
+
+    t = tc.Transcoder(None, None, max_bitrate=132, max_width=480, max_height=360, max_fps=15)
+    t._feed.close()
+    t._feed = CaptureFeed()
+    prefix = [mk(100, 90000, payload=b"\x78\x00\x01\x67")]
+    gop = [mk(100 + i, 90000 + i * 3600) for i in range(15)]
+    t._backlog_fn = lambda: (prefix, gop)
+    t.begin()
+
+    # Prefix + frame 0 stay at 90000; frames 1..13 sit at 90001..90013 (< 1 ms);
+    # frame 14 (live edge) sits at 90000 + 9000 = 99000.
+    ts_out = [st.unpack_from("!I", p, 4)[0] for p in sent]
+    assert ts_out[0] == 90000 and ts_out[1] == 90000
+    assert ts_out[2:15] == [90000 + i for i in range(1, 14)]
+    assert ts_out[15] == 99000
+
+    # A late fragment of frame 14 (orig ts = 90000 + 14*3600 = 140400) lands at
+    # the exact same 99000, and live frame 15 (144000) lands at 99000 + 3600.
+    t.feed(mk(115, 90000 + 14 * 3600))
+    t.feed(mk(116, 90000 + 15 * 3600))
+    assert st.unpack_from("!I", sent[-2], 4)[0] == 99000
+    assert st.unpack_from("!I", sent[-1], 4)[0] == 102600
+
+    # Short GOP (<= 2 frames) or mixed-SSRC GOP is left untouched.
+    t2 = tc.Transcoder(None, None)
+    t2._feed.close()
+    short_gop = [mk(1, 90000), mk(2, 93600)]
+    assert t2._compress_backlog([], short_gop) == ([], short_gop, None)
+    mixed = [mk(1, 90000, ssrc=1), mk(2, 93600, ssrc=1), mk(3, 120000, ssrc=2)]
+    assert t2._compress_backlog([], mixed) == ([], mixed, None)
+    tiny_span = [mk(1, 90000), mk(2, 90100), mk(3, 90200)]
+    assert t2._compress_backlog([], tiny_span) == ([], tiny_span, None)
+
+
+def test_transcoder_reanchors_same_ssrc_clock_jump_and_drops_old_straggler(monkeypatch, caplog):
+    """When a panel switches encoder mid-call on the same SSRC (40517 answering
+    a ring: 720x576@25fps -> 320x240@15fps with a ~20 s RTP clock jump or reset
+    to 0), Transcoder re-anchors AvRtp.ts_off to wall-clock elapsed time and
+    drops any pre-jump straggler without disturbing a genuine network pause."""
+    import logging
+    import struct as st
+
+    sent: list[bytes] = []
+
+    class CaptureFeed:
+        def sendto(self, data, _addr):
+            sent.append(data)
+
+        def close(self):
+            pass
+
+    def mk(seq, ts, ssrc=0x1111, payload=b"\x41\x00"):
+        return st.pack("!BBHII", 0x80, 96, seq, ts, ssrc) + payload
+
+    clock = [100.0]
+    monkeypatch.setattr(tc.time, "monotonic", lambda: clock[0])
+    caplog.set_level(logging.INFO, logger=tc.__name__)
+
+    t = tc.Transcoder(None, None)
+    t._feed.close()
+    t._feed = CaptureFeed()
+    t._backlog_fn = lambda: ([], [mk(100, 90000), mk(101, 93600)])
+    t.begin()
+
+    # Normal live packet 40 ms later (+3600 ticks): untouched.
+    clock[0] = 100.04
+    t.feed(mk(102, 97200))
+    assert st.unpack_from("!I", sent[-1], 4)[0] == 97200
+
+    # Genuine 3.0 s network pause where panel RTP clock matches wall clock:
+    # skew == 0, so NO re-anchor occurs.
+    clock[0] = 103.04
+    t.feed(mk(103, 97200 + 270000))
+    assert st.unpack_from("!I", sent[-1], 4)[0] == 367200
+
+    # Encoder switch on same SSRC: 0.8 s pause + 6 missed packets + +20 s jump.
+    clock[0] = 103.84
+    jumped_raw = 367200 + 20 * 90000
+    t.feed(mk(110, jumped_raw))          # fragment 1 of new IDR
+    t.feed(mk(111, jumped_raw))          # fragment 2 of same IDR (keeps exact ts)
+    expected_ts = 367200 + int(0.8 * 90000)
+    assert st.unpack_from("!I", sent[-2], 4)[0] == expected_ts
+    assert st.unpack_from("!I", sent[-1], 4)[0] == expected_ts
+    assert "clock jumped by" in caplog.text
+
+    # Late pre-jump straggler (old seq 104, old ts) is dropped cleanly.
+    before_count = len(sent)
+    prev_last = t._in_rtp.last
+    t.feed(mk(104, 367200 + 3600))
+    assert len(sent) == before_count
+    assert t._in_rtp.last == prev_last
+
+    # Next 15 fps frame advances smoothly by +6000 ticks (exact 1/15 s).
+    clock[0] = 103.84 + 1 / 15
+    t.feed(mk(112, jumped_raw + 6000))
+    assert st.unpack_from("!I", sent[-1], 4)[0] == expected_ts + 6000
+
+    # Same-SSRC backward reset to 0 after 0.5 s also re-anchors smoothly.
+    clock[0] = 103.84 + 1 / 15 + 0.5
+    t.feed(mk(115, 0))
+    assert st.unpack_from("!I", sent[-1], 4)[0] == expected_ts + 6000 + int(0.5 * 90000)
+
+    # Empty-backlog start initializes live tracker on the first live packet.
+    t2 = tc.Transcoder(None, None)
+    t2._feed.close()
+    t2._feed = CaptureFeed()
+    t2._backlog_fn = lambda: ([], [])
+    t2.begin()
+    t2.feed(mk(1, 50000))
+    assert t2._last_live_ts == 50000
+
+
+def test_transcoder_stall_and_delayed_burst_does_not_shift_clock(monkeypatch, caplog):
+    """A 2 s network stall followed by queued frames arriving in a burst must
+    NOT trigger same-SSRC clock re-anchoring (otherwise video stays ~2 s ahead
+    for the rest of the call). A 2 s missing-frame hole inside a 4 s delayed
+    burst also stays unshifted because it is still behind wall clock."""
+    import logging
+    import struct as st
+
+    sent: list[bytes] = []
+
+    class CaptureFeed:
+        def sendto(self, data, _addr):
+            sent.append(data)
+
+        def close(self):
+            pass
+
+    def mk(seq, ts_val, ssrc=0x1111):
+        return st.pack("!BBHII", 0x80, 96, seq, ts_val, ssrc) + b"\x41\x00"
+
+    clock = [100.0]
+    monkeypatch.setattr(tc.time, "monotonic", lambda: clock[0])
+    caplog.set_level(logging.INFO, logger=tc.__name__)
+
+    t = tc.Transcoder(None, None)
+    t._feed.close()
+    t._feed = CaptureFeed()
+    t._backlog_fn = lambda: ([], [mk(100, 900_000)])
+    t.begin()
+
+    # Slightly early packet (+10 ms ahead of baseline) gently tracks oscillator.
+    clock[0] = 100.03
+    t.feed(mk(101, 903_600))
+    clock[0] = 100.08
+    t.feed(mk(102, 907_200))
+
+    # 2.0 s network stall: 50 queued frames arrive in a 50 ms burst.
+    for i in range(1, 51):
+        clock[0] = 102.08 + i * 0.001
+        t.feed(mk(102 + i, 907_200 + i * 3600))
+    assert st.unpack_from("!I", sent[-1], 4)[0] == 907_200 + 50 * 3600
+
+    # 4.0 s stall followed by a delayed burst with a 2.0 s missing-frame hole.
+    clock[0] = 106.13
+    t.feed(mk(153, 907_200 + 51 * 3600))
+    clock[0] = 106.131
+    t.feed(mk(154, 907_200 + 101 * 3600))
+    clock[0] = 106.14
+    t.feed(mk(155, 907_200 + 150 * 3600))
+    assert st.unpack_from("!I", sent[-1], 4)[0] == 907_200 + 150 * 3600
+    assert "clock jumped by" not in caplog.text
+

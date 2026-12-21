@@ -69,6 +69,12 @@ class TestClockConversion:
     def test_rtcp_is_recognised(self):
         assert audio.is_rtcp(bytes([0x81, 200]) + bytes(10))   # SR
         assert audio.is_rtcp(bytes([0x81, 201]) + bytes(10))   # RR
+        assert audio.is_rtcp(bytes([0x81, 207]) + bytes(10))   # RFC 3611 XR (iOS)
+        assert audio.is_rtcp(bytes([0x80, 192]) + bytes(10))   # RFC 5761 lower bound
+        assert audio.is_rtcp(bytes([0x80, 223]) + bytes(10))   # RFC 5761 upper bound
+        assert not audio.is_rtcp(rtp(1, 0, pt=0))
+        assert not audio.is_rtcp(rtp(1, 0, pt=0, marker=True))
+        assert not audio.is_rtcp(rtp(1, 0, pt=96, marker=True))
         assert not audio.is_rtcp(rtp(1, 0, pt=110))
         assert not audio.is_rtcp(rtp(1, 0, pt=110, marker=True))
 
@@ -152,6 +158,46 @@ class TestToThePhone:
         assert bridge.stats["to_phone"] == 1
         first.close()
         intruder.close()
+
+    def test_sender_report_goes_out_with_first_audio_and_tracks_phone_clock(self, bridge_rig):
+        """Audio RTCP SRs give iOS / HomeHub the NTP↔RTP mapping needed to
+        lip-sync street audio with DirectVideo's SRs."""
+        loop, bridge, phone, _ours, _talk, pump = bridge_rig
+        enc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        enc.sendto(rtp(1, 48000 * 3, payload=b"strada", ssrc=0xCAFE),
+                   ("127.0.0.1", bridge.encoder_port))
+        pump()
+        first_pkt, _ = phone.recvfrom(2048)
+        second_pkt, _ = phone.recvfrom(2048)
+        assert not audio.is_rtcp(first_pkt), "RTP packet leaves before its SR"
+        assert audio.is_rtcp(second_pkt)
+        sr = srtp.SRTCPContext(KEY).unprotect(second_pkt)
+        assert sr is not None and sr[1] == 200
+        sr_ssrc, ntp_sec, _ntp_frac, sr_rtp_ts, pkt_cnt, oct_cnt = struct.unpack_from("!IIIIII", sr, 4)
+        assert sr_ssrc == 0xCAFE
+        assert ntp_sec > audio._NTP_EPOCH
+        assert abs(audio._signed32(sr_rtp_ts - 16000 * 3)) < 16000
+        assert pkt_cnt == 1 and oct_cnt == len(b"strada")
+        assert bridge.stats["sr_sent"] == 1
+        enc.close()
+
+    def test_sender_report_repeats_periodically(self, bridge_rig, monkeypatch):
+        loop, bridge, phone, _ours, _talk, pump = bridge_rig
+        monkeypatch.setattr(audio, "SR_INTERVAL", 0.04)
+        enc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        enc.sendto(rtp(1, 48000, payload=b"voce"), ("127.0.0.1", bridge.encoder_port))
+        pump(0.15)
+        assert bridge.stats["sr_sent"] >= 3
+        enc.close()
+
+    def test_rtp_payload_len_skips_csrc_extension_and_padding(self):
+        # 12B hdr + 4B CSRC + 8B ext (1 word) + 5B payload + 3B padding = 32B
+        hdr = bytes([0xB1, 110]) + struct.pack("!HII", 1, 0, 1)
+        csrc = b"\x00\x00\x00\x01"
+        ext = b"\xbe\xde\x00\x01" + b"\x11\x22\x33\x44"
+        pkt = hdr + csrc + ext + b"abcde" + b"\x00\x00\x03"
+        assert audio._rtp_payload_len(pkt) == 5
+        assert audio._rtp_payload_len(b"short") == 0
 
 
 class TestFromThePhone:
@@ -252,6 +298,58 @@ class TestTheVoiceDecoderComesAndGoes:
         pump()
         assert talk.recvfrom(2048)[0].endswith(b"ancora")
         assert len(bridge._test_starts) == 2
+
+    def test_silence_keepalive_keeps_decoder_warm_and_reanchors_next_talk(self, bridge_rig, monkeypatch):
+        """Between Talk presses (>10 s silence), periodic Opus silence keepalives
+        keep ffmpeg alive, and the next phone packet re-anchors its sequence and
+        timestamp cleanly without colliding with keepalive packets."""
+        loop, bridge, phone, ours, talk, pump = bridge_rig
+        ctx = srtp.SRTPContext(KEY)
+        phone.sendto(ctx.protect(rtp(10, 16000, payload=b"ciao", ssrc=0xAAAA)), ours)
+        pump()
+        first, _ = talk.recvfrom(2048)
+        seq0, ts0, ssrc0 = struct.unpack_from("!HII", first, 2)
+        assert seq0 == 10 and ts0 == 48000 and ssrc0 == 0xAAAA
+
+        # Simulate a pause and run the keepalive loop with a short interval.
+        monkeypatch.setattr(audio, "TALK_KEEPALIVE_S", 0.03)
+        fake_proc = types.SimpleNamespace(returncode=0)
+        bridge._talk_proc = fake_proc
+        bridge._talk_last_at = time.monotonic() - 1.0
+        async def start_ka():
+            bridge._track(bridge._keep_talk_alive(fake_proc))
+        loop.run_until_complete(start_ka())
+        pump(0.08)
+        ka, _ = talk.recvfrom(2048)
+        ka_seq, ka_ts, ka_ssrc = struct.unpack_from("!HII", ka, 2)
+        assert ka[12:] == audio._OPUS_SILENCE
+        assert ka_ssrc == 0xAAAA and ka_seq == 11 and ka_ts > ts0
+        # Drain any additional keepalives sent during pump(0.08).
+        talk.settimeout(0.02)
+        last_ka_seq, last_ka_ts = ka_seq, ka_ts
+        while True:
+            try:
+                more, _ = talk.recvfrom(2048)
+                last_ka_seq, last_ka_ts = struct.unpack_from("!HI", more, 2)
+            except OSError:
+                break
+        talk.settimeout(2)
+        bridge._talk_proc = None  # stop keepalive loop before resuming Talk
+
+        # Phone resumes Talk with seq=11 (would collide with keepalive seq 11!)
+        # and a timestamp older than the keepalive's timestamp, even with a new SSRC.
+        phone.sendto(ctx.protect(rtp(11, 16320, payload=b"eccomi", ssrc=0xBBBB)), ours)
+        pump()
+        resumed, _ = talk.recvfrom(2048)
+        r_seq, r_ts, r_ssrc = struct.unpack_from("!HII", resumed, 2)
+        assert resumed.endswith(b"eccomi")
+        assert r_ssrc == 0xAAAA, "decoder SSRC stays sticky across phone SSRC change"
+        assert r_seq == (last_ka_seq + 1) & 0xFFFF, "never collides with keepalive seq"
+        assert audio._signed32(r_ts - last_ka_ts) >= 960, "strictly monotonic past keepalive ts"
+
+    def test_keepalive_is_noop_before_voice_arrives(self, bridge_rig):
+        _loop, bridge, _phone, _ours, _talk, _pump = bridge_rig
+        assert bridge._send_talk_keepalive() is False
 
 
 class TestABrokenVoiceDecoder:
@@ -434,15 +532,15 @@ class TestStopping:
 
 
 class TestFirstVoice:
-    """Answering on Talk needs someone talking, not just packets from the phone:
-    if iOS sends audio with the microphone closed, opening the view must not
-    answer the ring (same rule as the voice answer on /audio_ws)."""
+    """Answering on Talk needs real speech, not silence or a stray mic click,
+    but must tolerate natural consonant dips and conversational iPhone levels
+    (the old VOICE_RMS=800 + instant-reset rule answered 0 of 33 field rings)."""
 
     @staticmethod
     def bridge(fired):
         b = audio.AudioBridge.__new__(audio.AudioBridge)
         b._on_first_voice = lambda: fired.append(True)
-        b._voice_fired, b._loud_ms = False, 0
+        b._voice_fired, b._loud_ms, b._quiet_ms = False, 0, 0
         return b
 
     @staticmethod
@@ -459,16 +557,32 @@ class TestFirstVoice:
             b._note_voice(self.frame(200))
         assert fired == []
 
-    def test_a_short_blip_does_not_answer(self):
+    def test_a_short_blip_followed_by_a_pause_does_not_answer(self):
         fired = []
         b = self.bridge(fired)
-        n = audio.media.VOICE_ANSWER_MS // audio.PCM_FRAME_MS - 1
+        n = audio.HOMEKIT_VOICE_ANSWER_MS // audio.PCM_FRAME_MS - 1
+        pause = audio.HOMEKIT_VOICE_GAP_MS // audio.PCM_FRAME_MS + 1
         for _ in range(n):
             b._note_voice(self.frame(5000))
-        b._note_voice(self.frame(0))              # the blip ends: the count restarts
+        for _ in range(pause):                    # real pause (>60 ms): count resets
+            b._note_voice(self.frame(0))
         for _ in range(n):
             b._note_voice(self.frame(5000))
         assert fired == []
+
+    def test_natural_speech_with_consonant_dips_and_normal_volume_answers(self):
+        """Saying 'Pronto?' at conversational iPhone AGC levels (~RMS 500-700)
+        has 20-40 ms stop-consonant closures: it must bridge them and answer."""
+        fired = []
+        b = self.bridge(fired)
+        # First syllable (60 ms @ RMS 550), 40 ms /t/ closure (RMS 0), second syllable (60 ms @ RMS 550)
+        for _ in range(3):
+            b._note_voice(self.frame(550))
+        for _ in range(2):
+            b._note_voice(self.frame(0))
+        for _ in range(3):
+            b._note_voice(self.frame(550))
+        assert fired == [True]
 
     def test_sustained_speech_answers_once(self):
         fired = []
@@ -476,6 +590,22 @@ class TestFirstVoice:
         for _ in range(50):
             b._note_voice(self.frame(5000))
         assert fired == [True]
+
+    def test_separate_talk_presses_without_intervening_pcm_reset_voice_gate(self, monkeypatch):
+        """When Talk is released iOS stops sending RTP (no quiet PCM frames);
+        two brief 60 ms noise bursts seconds apart must not add up to 120 ms."""
+        fired = []
+        b = self.bridge(fired)
+        clock = [100.0]
+        monkeypatch.setattr(audio.time, "monotonic", lambda: clock[0])
+        for _ in range(3):                        # 60 ms burst
+            b._note_voice(self.frame(5000))
+            clock[0] += 0.02
+        clock[0] += 2.0                           # 2 s gap with zero PCM frames
+        for _ in range(3):                        # another 60 ms burst
+            b._note_voice(self.frame(5000))
+            clock[0] += 0.02
+        assert fired == [], "separate bursts across a silent gap must reset accumulator"
 
 
 class TestPortPairs:
@@ -743,6 +873,8 @@ class TestEndOfTheStream:
         enc.sendto(rtp(1, 0, ssrc=0xCAFE), ("127.0.0.1", bridge.encoder_port))
         pump()
         phone.recvfrom(2048)                           # the audio packet
+        sr_plain = srtp.SRTCPContext(KEY).unprotect(phone.recvfrom(2048)[0])
+        assert sr_plain[1] == 200                      # immediate audio RTCP SR
         bridge.send_bye()
         pump()
         plain = srtp.SRTCPContext(KEY).unprotect(phone.recvfrom(2048)[0])
@@ -954,3 +1086,202 @@ def test_port_bound_sees_a_taken_port():
         assert audio.port_bound(s.getsockname()[1])
     port = audio.free_udp_port()
     assert not audio.port_bound(port)
+
+
+class TestAudioBridgeHardening:
+    """Regression tests for talk keepalive timing, bidirectional SSRC jumps,
+    bind-timeout cleanup, UDP OSError resilience, and background task logging."""
+
+    def test_keep_talk_alive_sleeps_only_remaining_interval(self, monkeypatch):
+        """Voice ending just after the keepalive task starts must still get a
+        keepalive at ~TALK_KEEPALIVE_S, not 2 * TALK_KEEPALIVE_S (~10 s)."""
+        monkeypatch.setattr(audio, "TALK_KEEPALIVE_S", 0.08)
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            await bridge.start()
+            sent_at: list[float] = []
+            proc = object()
+            bridge._talk_proc = proc
+            bridge._talk_ready = True
+            bridge._talk_ssrc = 0x1234
+            bridge._talk_next_seq = 1
+            bridge._talk_last_ts = 960
+            t0 = time.monotonic()
+            bridge._talk_last_at = t0
+
+            orig = bridge._send_talk_keepalive
+
+            def track_ka():
+                ok = orig()
+                if ok:
+                    sent_at.append(time.monotonic())
+                return ok
+
+            monkeypatch.setattr(bridge, "_send_talk_keepalive", track_ka)
+            task = asyncio.create_task(bridge._keep_talk_alive(proc))
+            # Simulate a voice packet arriving 0.02 s into the first sleep.
+            await asyncio.sleep(0.02)
+            last_voice = time.monotonic()
+            bridge._talk_last_at = last_voice
+            await asyncio.sleep(0.10)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            bridge._talk_proc = None
+            await bridge.stop()
+            assert sent_at, "keepalive must fire right after TALK_KEEPALIVE_S"
+            gap = sent_at[0] - last_voice
+            assert gap < audio.TALK_KEEPALIVE_S * 1.5, f"keepalive delayed too long: {gap:.3f}s"
+
+        asyncio.run(scenario())
+
+    def test_prepare_talk_packet_reanchors_forward_ssrc_timestamp_jump(self):
+        """A phone SSRC swap jumping +10 hours ahead must re-anchor smoothly to
+        wall-clock pace, just like a backward timestamp jump."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        try:
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 24000, lambda _p: None)
+            p1 = bridge._prepare_talk_packet(rtp(10, 10000, ssrc=0x1111))
+            ts1 = struct.unpack_from("!I", p1, 4)[0]
+            # New SSRC starts +500 million ticks (~5.8 hours at 24 kHz) ahead.
+            p2 = bridge._prepare_talk_packet(rtp(1, (10000 + 500_000_000) & 0xFFFFFFFF, ssrc=0x2222))
+            p3 = bridge._prepare_talk_packet(rtp(2, (10480 + 500_000_000) & 0xFFFFFFFF, ssrc=0x2222))
+            seq1, seq2, seq3 = (struct.unpack_from("!H", p, 2)[0] for p in (p1, p2, p3))
+            ts2 = struct.unpack_from("!I", p2, 4)[0]
+            ts3 = struct.unpack_from("!I", p3, 4)[0]
+            assert (seq2 - seq1) & 0xFFFF == 1
+            assert (seq3 - seq2) & 0xFFFF == 1
+            delta = audio._signed32(ts2 - ts1)
+            assert 960 <= delta < 48000, f"expected smooth re-anchor, got delta={delta}"
+            assert (ts3 - ts2) & 0xFFFFFFFF == 960
+        finally:
+            sock.close()
+
+    def test_launch_talk_decoder_stops_proc_when_port_never_binds(self, monkeypatch):
+        """If ffmpeg never binds the loopback port within the wait window, the
+        launch fails cleanly, kills the stuck process, and holds pending packets."""
+        stopped = []
+
+        class HungFfmpeg:
+            returncode = None
+            stdout = None
+            stderr = None
+
+            def terminate(self):
+                stopped.append("term")
+                self.returncode = -15
+
+            def kill(self):
+                stopped.append("kill")
+                self.returncode = -9
+
+            async def wait(self):
+                return self.returncode if self.returncode is not None else 0
+
+        async def spawn(*_a, **_kw):
+            return HungFfmpeg()
+
+        monkeypatch.setattr(audio.asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr(audio, "port_bound", lambda _port: False)
+        real_sleep = asyncio.sleep
+        monkeypatch.setattr(audio.asyncio, "sleep", lambda _s: real_sleep(0))
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            await bridge.start()
+            bridge._talk_pending.append(rtp(1, 960))
+            ok = await bridge._launch_talk_decoder()
+            assert ok is False
+            assert bridge._talk_ready is False
+            assert bridge._talk_proc is None
+            assert len(bridge._talk_pending) == 1
+            assert stopped, "stuck ffmpeg must be stopped on bind timeout"
+            await bridge.stop()
+
+        asyncio.run(scenario())
+
+    def test_udp_oserror_does_not_crash_bridge_sends(self, caplog):
+        """Transient OSError on UDP sendto must not kill _sr_loop, keepalive,
+        encoder forwarding, voice delivery, or BYE."""
+        class BrokenTransport:
+            def sendto(self, _data, _addr):
+                raise OSError("network unreachable")
+
+            def close(self):
+                pass
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            await bridge.start()
+            # Swap transports for broken ones to exercise every OSError guard.
+            real_phone, real_talk = bridge._phone_tr, bridge._talk_tr
+            bridge._phone_tr = BrokenTransport()
+            bridge._talk_tr = BrokenTransport()
+            bridge._talk_ready = True
+            bridge._talk_ssrc = 0x1111
+            bridge._talk_next_seq = 1
+            bridge._talk_last_ts = 960
+            bridge._talk_last_at = time.monotonic() - 1.0
+            bridge._from_encoder(rtp(1, 960, ssrc=0x2222), ("127.0.0.1", 55555))
+            bridge._last_rtp_ts = 960
+            bridge._last_rtp_wall = time.time()
+            bridge._send_sr()
+            assert bridge.stats["sr_sent"] == 0
+            assert bridge._send_talk_keepalive() is False
+            bridge._deliver_voice(rtp(2, 1920))
+            bridge.send_bye()
+
+            async def boom():
+                raise RuntimeError("background task boom")
+
+            task = bridge._track(boom())
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.sleep(0)
+            bridge._phone_tr, bridge._talk_tr = real_phone, real_talk
+            await bridge.stop()
+
+        asyncio.run(scenario())
+        assert "HomeKit audio background task failed" in caplog.text
+
+    def test_failed_initial_sr_starts_only_one_periodic_loop(self):
+        """If RTP succeeds while RTCP SR repeatedly raises OSError, _from_encoder
+        must still start only one _sr_loop task, not one per audio packet."""
+        calls = {"rtp": 0, "sr": 0}
+
+        class FailRtcpOnly:
+            def sendto(self, data, _addr):
+                if audio.is_rtcp(data):
+                    calls["sr"] += 1
+                    raise OSError("rtcp blocked")
+                calls["rtp"] += 1
+
+            def close(self):
+                pass
+
+        async def scenario():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.setblocking(False)
+            bridge = audio.AudioBridge(sock, ("127.0.0.1", 9), KEY, 16000, lambda _p: None)
+            await bridge.start()
+            real_phone = bridge._phone_tr
+            bridge._phone_tr = FailRtcpOnly()
+            for seq in range(1, 6):
+                bridge._from_encoder(rtp(seq, seq * 960, ssrc=0x2222), ("127.0.0.1", 55555))
+            sr_tasks = [t for t in bridge._tasks if "_sr_loop" in t.get_coro().__qualname__]
+            assert len(sr_tasks) == 1, f"expected 1 _sr_loop task, got {len(sr_tasks)}"
+            assert calls["rtp"] == 5 and calls["sr"] == 1
+            bridge._phone_tr = real_phone
+            await bridge.stop()
+
+        asyncio.run(scenario())
