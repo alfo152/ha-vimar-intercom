@@ -6,6 +6,41 @@ Italian and are kept as they were written.
 
 ## [Unreleased]
 
+## [1.0.34] - 2026-12-21
+
+> **⚠ Before you update**
+>
+> - After a ring is answered on another device (indoor monitor or VIEW app), automatic camera views pause for 15 s so tapping a stale notification does not barge into that call (manual calls and new rings are unaffected) ([#249](https://github.com/ha-vimar/ha-vimar-intercom/pull/249))
+> - HomeKit Talk-to-answer is now more sensitive (RMS 400 over 120 ms, bridging consonant gaps up to 60 ms) so short words like "Pronto?" answer reliably on iOS ([#249](https://github.com/ha-vimar/ha-vimar-intercom/pull/249))
+
+### Bug fixes
+
+- Restore HomeKit and cloud relay reliability for live video, two-way audio, Talk-to-answer, and SIP call teardown ([#249](https://github.com/ha-vimar/ha-vimar-intercom/pull/249))
+- Echo Record-Route in incoming 183/200 OK so cloud panels can route ACK and BYE, and recover zombie calls on dead RTP ([#249](https://github.com/ha-vimar/ha-vimar-intercom/pull/249))
+- Honor HomeKit negotiated video caps and RTCP TMMBR with leaky-bucket VFR rate limiting, non-blocking encoder replacement, and early outgoing audio ([#249](https://github.com/ha-vimar/ha-vimar-intercom/pull/249))
+- Buffer reordered opening H.264 FU-A fragments, flush frame-0 ring snapshots immediately, and pre-warm HomeKit Talk ([#249](https://github.com/ha-vimar/ha-vimar-intercom/pull/249))
+- Authenticate cloud SIP INVITE/MESSAGE/BYE on 401/407, suppress unsupported keyframe INFO retries, handle glare CANCELs, and harden SRTP/RTP/config probes ([#249](https://github.com/ha-vimar/ha-vimar-intercom/pull/249))
+- Bound WebSocket broadcasts and ring clip recording, and guard ring photos and clips against cross-ring overwrites ([#249](https://github.com/ha-vimar/ha-vimar-intercom/pull/249))
+- Opening the door from the card's connection with a target that has stray spaces now uses that panel's own door command ([#252](https://github.com/ha-vimar/ha-vimar-intercom/pull/252))
+- A malformed SIP message (numbers, quoted names, SRTP keys) no longer interrupts registration, a call or a ring ([#252](https://github.com/ha-vimar/ha-vimar-intercom/pull/252))
+- Panels whose address includes a port keep their own video parameters ([#252](https://github.com/ha-vimar/ha-vimar-intercom/pull/252))
+- HomeKit starts with a new setup code when the saved one is not valid ([#253](https://github.com/ha-vimar/ha-vimar-intercom/pull/253))
+- The ring list no longer fails when a photo is removed while it is being read ([#253](https://github.com/ha-vimar/ha-vimar-intercom/pull/253))
+
+### Documentation
+
+- Document 40517 incoming ring stream differences, HomeKit cloud behavior, and dual-transport (cloud TLS and local UDP) rules ([#249](https://github.com/ha-vimar/ha-vimar-intercom/pull/249))
+
+### Security
+
+- A password, token or name that contains a quote is now hidden whole in the log ([#251](https://github.com/ha-vimar/ha-vimar-intercom/pull/251))
+- IPv6 tunnel addresses (6to4, Teredo, local-use NAT64) that lead outside the network are no longer treated as local ([#251](https://github.com/ha-vimar/ha-vimar-intercom/pull/251))
+- Passwords and tokens are now hidden in the log also inside nested JSON and in lines cut in the middle of a value ([#256](https://github.com/ha-vimar/ha-vimar-intercom/pull/256))
+
+### Other changes
+
+- More HomeKit, media and setup tests, and fewer timing-dependent ones ([#253](https://github.com/ha-vimar/ha-vimar-intercom/pull/253))
+
 ## [1.0.33] - 2026-12-20
 
 > **⚠ Before you update**
